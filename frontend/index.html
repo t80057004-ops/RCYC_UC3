@@ -57,6 +57,7 @@
               name="customer_id"
               type="text"
               inputmode="numeric"
+              autocomplete="off"
               class="login-input mono"
               placeholder="Enter your Customer ID"
               required
@@ -69,6 +70,7 @@
                 id="loginPassword"
                 name="password"
                 type="password"
+                autocomplete="current-password"
                 class="login-input login-password-input"
                 placeholder="Enter your password"
                 required
@@ -85,7 +87,10 @@
             </div>
           </div>
           <div id="loginError" class="login-error hidden" role="alert"></div>
-          <button type="submit" id="loginSubmitBtn" class="login-submit-btn">Sign in</button>
+          <button type="submit" id="loginSubmitBtn" class="login-submit-btn" aria-busy="false">
+            <span id="loginSpinner" class="login-spinner hidden" aria-hidden="true"></span>
+            <span id="loginSubmitLabel">Sign in</span>
+          </button>
           <button type="button" id="continueVisitorBtn" class="login-secondary-btn">Continue without signing in</button>
         </form>
       </div>
@@ -185,9 +190,8 @@
               title="Collapse sidebar"
             >
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <line x1="3" y1="6" x2="21" y2="6"/>
-                <line x1="3" y1="12" x2="21" y2="12"/>
-                <line x1="3" y1="18" x2="21" y2="18"/>
+                <line x1="18" y1="6" x2="6" y2="18"/>
+                <line x1="6" y1="6" x2="18" y2="18"/>
               </svg>
             </button>
           </div>
@@ -333,7 +337,7 @@
         <div id="chatMessages" class="chat-messages" aria-live="polite" aria-relevant="additions"></div>
 
         <!-- Typing Indicator (left column with MARIS avatar) -->
-        <div id="typingIndicator" class="typing-indicator is-idle" aria-live="polite" aria-hidden="true">
+        <div id="typingIndicator" class="typing-indicator is-idle" role="status" aria-live="polite" aria-hidden="true">
           <div class="maris-avatar typing-avatar" aria-hidden="true">
             <svg width="20" height="20" viewBox="0 0 36 36" fill="none" aria-hidden="true">
               <path d="M18 5L29 24H18V5Z" fill="var(--gold)"/>
@@ -343,7 +347,7 @@
           </div>
           <div class="typing-bubble">
             <span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-            <span>MARIS is typing…</span>
+            <span id="typingIndicatorText">MARIS is thinking...</span>
           </div>
         </div>
 
@@ -363,6 +367,7 @@
           </div>
 
           <div id="attachmentError" class="attachment-error hidden" role="alert"></div>
+          <div id="voiceError" class="voice-error hidden" role="alert"></div>
 
           <form id="chatForm" class="composer-bar" autocomplete="off">
             <input
@@ -390,6 +395,21 @@
               placeholder="Ask MARIS about a voyage, dining, preferences, or onboard experience..."
               aria-label="Ask MARIS"
             ></textarea>
+            <button
+              type="button"
+              id="voiceInputBtn"
+              class="voice-btn"
+              aria-label="Dictate message"
+              aria-pressed="false"
+              title="Dictate message"
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+                <line x1="12" y1="19" x2="12" y2="23"></line>
+                <line x1="8" y1="23" x2="16" y2="23"></line>
+              </svg>
+            </button>
             <button type="submit" id="sendBtn" class="send-btn" aria-label="Send message">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <line x1="22" y1="2" x2="11" y2="13"></line>

@@ -1694,6 +1694,17 @@ textarea:focus-visible {
   40% { opacity: 1; }
 }
 
+.assistant-reply-text.is-streaming::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 3px;
+  vertical-align: -0.15em;
+  background-color: var(--gold-ui);
+  animation: marisPulse 0.9s infinite ease-in-out;
+}
+
 /* Centered Bottom Composer Region */
 .composer-region {
   flex: none;
@@ -1819,7 +1830,8 @@ textarea:focus-visible {
   color: var(--alert-text);
 }
 
-.attachment-error {
+.attachment-error,
+.voice-error {
   padding: 0.42rem 0.75rem;
   border-radius: 10px;
   background-color: var(--alert-bg);
@@ -1827,6 +1839,7 @@ textarea:focus-visible {
   color: var(--alert-text);
   font-size: 0.78rem;
   font-weight: 600;
+  line-height: 1.4;
 }
 
 /* Rounded ChatGPT-Style Composer Pill */
@@ -1850,7 +1863,12 @@ textarea:focus-visible {
   box-shadow: 0 0 0 3px var(--focus-ring-soft);
 }
 
-.attach-btn {
+.composer-bar.is-listening {
+  border-color: var(--alert-border);
+}
+
+.attach-btn,
+.voice-btn {
   width: 38px;
   height: 38px;
   border-radius: 50%;
@@ -1862,16 +1880,40 @@ textarea:focus-visible {
   justify-content: center;
   cursor: pointer;
   flex-shrink: 0;
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
 }
 
-.attach-btn:hover {
+.attach-btn:hover,
+.voice-btn:hover {
   background-color: var(--surface-hover);
   color: var(--gold-text);
 }
 
-.attach-btn:disabled {
+.attach-btn:disabled,
+.voice-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.voice-btn.is-listening {
+  background-color: var(--alert-solid-bg);
+  color: var(--on-alert-solid);
+  animation: voice-pulse 1.4s ease-in-out infinite;
+}
+
+.voice-btn.is-listening:hover {
+  background-color: var(--alert-solid-bg);
+  color: var(--on-alert-solid);
+}
+
+@keyframes voice-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(155, 44, 26, 0.35);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(155, 44, 26, 0);
+  }
 }
 
 .composer-input {
@@ -2426,6 +2468,12 @@ textarea:focus-visible {
   box-shadow: 0 0 0 3px var(--focus-ring-soft);
 }
 
+.login-input[readonly] {
+  color: var(--text);
+  opacity: 1;
+  cursor: default;
+}
+
 .login-error {
   padding: 0.55rem 0.75rem;
   background-color: var(--alert-bg);
@@ -2438,6 +2486,10 @@ textarea:focus-visible {
 
 .login-submit-btn {
   height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
   border: 1px solid var(--btn-primary-border);
   border-radius: 10px;
   background-color: var(--btn-primary-bg);
@@ -2446,6 +2498,22 @@ textarea:focus-visible {
   font-size: 0.92rem;
   font-weight: 600;
   cursor: pointer;
+}
+
+.login-spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  flex-shrink: 0;
+  animation: login-spin 0.7s linear infinite;
+}
+
+@keyframes login-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .login-submit-btn:hover {
@@ -2712,6 +2780,14 @@ textarea:focus-visible {
   .composer-bar {
     border-radius: 20px;
     padding: 0.35rem 0.42rem 0.35rem 0.45rem;
+    gap: 0.25rem;
+  }
+
+  .attach-btn,
+  .voice-btn,
+  .send-btn {
+    width: 34px;
+    height: 34px;
   }
 
   .welcome-section {

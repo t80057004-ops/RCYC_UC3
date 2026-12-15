@@ -32,6 +32,7 @@ const MAX_CONVERSATIONS_PER_CUSTOMER = 30;
 const MAX_MESSAGES_PER_CONVERSATION = 60;
 const MOBILE_BREAKPOINT_PX = 1100;
 const FOLLOWUP_CHIPS_IDLE_MS = 8000;
+const LOGIN_TIMEOUT_MS = 15000;
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
 const ALLOWED_ATTACHMENT_EXT_MIME = {
@@ -174,10 +175,12 @@ const state = {
   history: [],
   uiMessages: [],
   busy: false,
+  loginSubmitting: false,
   voyagesLoaded: false,
   followupIdleTimer: null,
   pendingSuggestedReplies: [],
   pendingAttachment: null,
+  voiceListening: false,
 };
 
 const el = {
@@ -188,6 +191,8 @@ const el = {
   togglePasswordBtn: document.getElementById("togglePasswordBtn"),
   loginError: document.getElementById("loginError"),
   loginSubmitBtn: document.getElementById("loginSubmitBtn"),
+  loginSpinner: document.getElementById("loginSpinner"),
+  loginSubmitLabel: document.getElementById("loginSubmitLabel"),
   continueVisitorBtn: document.getElementById("continueVisitorBtn"),
   workspaceMain: document.getElementById("workspaceMain"),
   sidebarToggleBtn: document.getElementById("sidebarToggleBtn"),
@@ -234,16 +239,19 @@ const el = {
   toggleContextPacketBtn: document.getElementById("toggleContextPacketBtn"),
   chatMessages: document.getElementById("chatMessages"),
   typingIndicator: document.getElementById("typingIndicator"),
+  typingIndicatorText: document.getElementById("typingIndicatorText"),
   quickPrompts: document.getElementById("quickPrompts"),
   attachmentChipWrap: document.getElementById("attachmentChipWrap"),
   attachmentFileName: document.getElementById("attachmentFileName"),
   attachmentFileSize: document.getElementById("attachmentFileSize"),
   removeAttachmentBtn: document.getElementById("removeAttachmentBtn"),
   attachmentError: document.getElementById("attachmentError"),
+  voiceError: document.getElementById("voiceError"),
   fileAttachInput: document.getElementById("fileAttachInput"),
   attachFileBtn: document.getElementById("attachFileBtn"),
   chatForm: document.getElementById("chatForm"),
   messageInput: document.getElementById("messageInput"),
+  voiceInputBtn: document.getElementById("voiceInputBtn"),
   sendBtn: document.getElementById("sendBtn"),
   sidebarPanel: document.getElementById("guest-profile-panel"),
   profileKicker: document.getElementById("profileKicker"),
@@ -1722,7 +1730,189 @@ function handleSelectedFile(file) {
   reader.readAsDataURL(file);
 }
 
+const DEFAULT_COMPOSER_PLACEHOLDER =
+  "Ask MARIS about a voyage, dining, preferences, or onboard experience...";
+let activeSpeechRecognition = null;
+let dictationBaseText = "";
+
+function getSpeechRecognitionConstructor() {
+  if (typeof window === "undefined") return null;
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+}
+
+function showVoiceError(message) {
+  if (!el.voiceError) return;
+  el.voiceError.textContent = message;
+  el.voiceError.classList.remove("hidden");
+}
+
+function hideVoiceError() {
+  if (!el.voiceError) return;
+  el.voiceError.textContent = "";
+  el.voiceError.classList.add("hidden");
+}
+
+function syncVoiceButtonUi(listening) {
+  state.voiceListening = Boolean(listening);
+  if (el.voiceInputBtn) {
+    el.voiceInputBtn.classList.toggle("is-listening", state.voiceListening);
+    el.voiceInputBtn.setAttribute("aria-pressed", String(state.voiceListening));
+    el.voiceInputBtn.setAttribute(
+      "aria-label",
+      state.voiceListening ? "Stop dictation" : "Dictate message"
+    );
+    el.voiceInputBtn.title = state.voiceListening ? "Stop dictation" : "Dictate message";
+  }
+  if (el.chatForm) {
+    el.chatForm.classList.toggle("is-listening", state.voiceListening);
+  }
+  if (el.messageInput) {
+    el.messageInput.placeholder = state.voiceListening
+      ? "Listening... speak your inquiry"
+      : DEFAULT_COMPOSER_PLACEHOLDER;
+  }
+}
+
+function stopVoiceRecognition({ abort = false } = {}) {
+  const rec = activeSpeechRecognition;
+  activeSpeechRecognition = null;
+  dictationBaseText = el.messageInput ? el.messageInput.value : "";
+  syncVoiceButtonUi(false);
+  if (rec) {
+    try {
+      if (abort && typeof rec.abort === "function") {
+        rec.abort();
+      } else if (typeof rec.stop === "function") {
+        rec.stop();
+      }
+    } catch (err) {
+      // Ignore already-stopped recognition errors
+    }
+  }
+}
+
+function mapSpeechRecognitionError(errorCode) {
+  switch (String(errorCode || "").toLowerCase()) {
+    case "aborted":
+      return "";
+    case "not-allowed":
+    case "service-not-allowed":
+      return "Microphone access is blocked. Click the site settings icon next to the browser address bar, set Microphone to Allow, and reload. If you are viewing inside an embedded preview that blocks mic access, open the app URL in its own browser tab.";
+    case "audio-capture":
+      return "No microphone was found. Check your microphone connection.";
+    case "no-speech":
+      return "No speech was detected. Please try speaking again.";
+    case "network":
+      return "Voice dictation requires an active network connection in this browser.";
+    default:
+      return "Voice dictation encountered an issue. Please try again.";
+  }
+}
+
+function startVoiceRecognition() {
+  if (state.busy) return;
+  hideVoiceError();
+  hideAttachmentError();
+
+  const SpeechRecognitionCtor = getSpeechRecognitionConstructor();
+  if (!SpeechRecognitionCtor) {
+    syncVoiceButtonUi(false);
+    showVoiceError("Voice dictation is not supported in this browser.");
+    return;
+  }
+
+  if (activeSpeechRecognition) {
+    stopVoiceRecognition({ abort: true });
+  }
+
+  const recognition = new SpeechRecognitionCtor();
+  recognition.continuous = true;
+  recognition.interimResults = true;
+  recognition.maxAlternatives = 1;
+  recognition.lang =
+    typeof navigator !== "undefined" && navigator.language ? navigator.language : "en-US";
+
+  dictationBaseText = el.messageInput ? el.messageInput.value : "";
+  activeSpeechRecognition = recognition;
+  syncVoiceButtonUi(true);
+
+  recognition.onstart = () => {
+    if (activeSpeechRecognition !== recognition) return;
+    syncVoiceButtonUi(true);
+  };
+
+  recognition.onresult = (event) => {
+    if (activeSpeechRecognition !== recognition || !event || !event.results) return;
+    let finalTranscript = "";
+    let interimTranscript = "";
+    for (let i = 0; i < event.results.length; i += 1) {
+      const result = event.results[i];
+      const alt = result && result[0];
+      const piece = alt && alt.transcript ? String(alt.transcript) : "";
+      if (!piece) continue;
+      if (result.isFinal) {
+        finalTranscript += piece;
+      } else {
+        interimTranscript += piece;
+      }
+    }
+    const spoken = `${finalTranscript}${interimTranscript}`.trimStart();
+    const prefix = dictationBaseText
+      ? /\s$/.test(dictationBaseText)
+        ? dictationBaseText
+        : `${dictationBaseText} `
+      : "";
+    const nextValue = spoken ? `${prefix}${spoken}` : dictationBaseText;
+    if (el.messageInput) {
+      el.messageInput.value = nextValue;
+      autoResizeMessageInput(el.messageInput);
+    }
+    if (hasSentUserMessage() && nextValue.trim()) {
+      hideChips({ clearPending: false });
+    }
+  };
+
+  recognition.onerror = (event) => {
+    if (activeSpeechRecognition !== recognition) return;
+    const msg = mapSpeechRecognitionError(event && event.error);
+    activeSpeechRecognition = null;
+    syncVoiceButtonUi(false);
+    if (msg) {
+      showVoiceError(msg);
+    }
+  };
+
+  recognition.onend = () => {
+    if (activeSpeechRecognition !== recognition) return;
+    activeSpeechRecognition = null;
+    dictationBaseText = el.messageInput ? el.messageInput.value : "";
+    syncVoiceButtonUi(false);
+  };
+
+  try {
+    recognition.start();
+  } catch (err) {
+    activeSpeechRecognition = null;
+    syncVoiceButtonUi(false);
+    showVoiceError("Could not start voice dictation. Please try again.");
+  }
+}
+
+function toggleVoiceRecognition() {
+  if (state.busy) return;
+  if (state.voiceListening) {
+    stopVoiceRecognition();
+    if (el.messageInput && typeof el.messageInput.focus === "function") {
+      el.messageInput.focus();
+    }
+  } else {
+    startVoiceRecognition();
+  }
+}
+
 function startNewConversation() {
+  stopVoiceRecognition({ abort: true });
+  hideVoiceError();
   state.activeConversationId = null;
   state.pendingDeleteConversationId = null;
   state.openRowMenuConversationId = null;
@@ -2182,6 +2372,362 @@ function showCopyButtonFeedback(btnEl, labelEl, message, durationMs = 1500) {
   }, durationMs);
 }
 
+function showTypingIndicator(label = "MARIS is thinking...") {
+  if (el.typingIndicatorText) {
+    el.typingIndicatorText.textContent = label;
+  }
+  if (el.typingIndicator) {
+    el.typingIndicator.classList.remove("is-idle");
+    el.typingIndicator.setAttribute("aria-hidden", "false");
+  }
+}
+
+function hideTypingIndicator() {
+  if (el.typingIndicator) {
+    el.typingIndicator.classList.add("is-idle");
+    el.typingIndicator.setAttribute("aria-hidden", "true");
+  }
+}
+
+function buildVoyageCardsRow(cardsToRender) {
+  if (!cardsToRender || cardsToRender.length === 0) return null;
+  const cardsRow = document.createElement("div");
+  cardsRow.className = "voyage-cards-row";
+
+  for (const v of cardsToRender) {
+    const cardBtn = document.createElement("button");
+    cardBtn.type = "button";
+    cardBtn.className = "voyage-mini-card";
+
+    const leftDiv = document.createElement("div");
+    leftDiv.className = "voyage-mini-left";
+
+    const tileDiv = document.createElement("div");
+    tileDiv.className = "voyage-sail-tile";
+    tileDiv.setAttribute("aria-hidden", "true");
+    tileDiv.innerHTML = `
+      <svg width="24" height="24" viewBox="0 0 36 36" fill="none">
+        <path d="M18 6L28 24H18V6Z" fill="var(--sail-primary)"/>
+        <path d="M16 10L9 24H16V10Z" fill="var(--sail-secondary)"/>
+        <path d="M6 26H30L27 29.5H9L6 26Z" fill="var(--sail-primary)"/>
+      </svg>
+    `;
+
+    const infoDiv = document.createElement("div");
+    infoDiv.className = "voyage-mini-info";
+
+    const titleDiv = document.createElement("div");
+    titleDiv.className = "voyage-mini-title";
+    titleDiv.textContent = v.voyage_name;
+
+    const subDiv = document.createElement("div");
+    subDiv.className = "voyage-mini-sub";
+    subDiv.textContent = `${v.duration} nights | From ${formatCurrency(v.price)} per guest`;
+
+    const metaDiv = document.createElement("div");
+    metaDiv.className = "voyage-mini-meta";
+    metaDiv.textContent = `${v.voyage_id} · ${v.destination} · ${v.yacht_name}`;
+
+    infoDiv.appendChild(titleDiv);
+    infoDiv.appendChild(subDiv);
+    infoDiv.appendChild(metaDiv);
+
+    leftDiv.appendChild(tileDiv);
+    leftDiv.appendChild(infoDiv);
+
+    const chevron = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    chevron.setAttribute("class", "voyage-chevron");
+    chevron.setAttribute("width", "18");
+    chevron.setAttribute("height", "18");
+    chevron.setAttribute("viewBox", "0 0 24 24");
+    chevron.setAttribute("fill", "none");
+    chevron.setAttribute("stroke", "currentColor");
+    chevron.setAttribute("stroke-width", "2");
+    chevron.setAttribute("stroke-linecap", "round");
+    chevron.setAttribute("stroke-linejoin", "round");
+    chevron.setAttribute("aria-hidden", "true");
+    chevron.innerHTML = '<polyline points="9 18 15 12 9 6"></polyline>';
+
+    cardBtn.appendChild(leftDiv);
+    cardBtn.appendChild(chevron);
+
+    cardBtn.addEventListener("click", () => {
+      sendMessage(`Tell me the highlights and suite options for ${v.voyage_id} (${v.voyage_name}).`);
+    });
+    cardsRow.appendChild(cardBtn);
+  }
+
+  return cardsRow;
+}
+
+function buildAssistantFooter({ content, replyTextWrap, timeStr, conversationId, messageId, vote }) {
+  const footer = document.createElement("div");
+  footer.className = "assistant-footer";
+
+  const timeEl = document.createElement("span");
+  timeEl.className = "msg-time assistant-msg-time";
+  timeEl.textContent = timeStr;
+  footer.appendChild(timeEl);
+
+  const actionsBar = document.createElement("div");
+  actionsBar.className = "assistant-actions";
+
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "copy-reply-btn";
+  copyBtn.setAttribute("aria-label", "Copy reply");
+  copyBtn.title = "Copy reply";
+  copyBtn.innerHTML = `
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+    </svg>
+  `;
+
+  const copyLabel = document.createElement("span");
+  copyLabel.className = "copy-reply-label hidden";
+  copyBtn.appendChild(copyLabel);
+
+  copyBtn.addEventListener("click", async () => {
+    const plain = toPlainTextReply(content);
+    let copied = false;
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function"
+    ) {
+      try {
+        await navigator.clipboard.writeText(plain);
+        copied = true;
+      } catch (err) {
+        copied = false;
+      }
+    }
+    if (copied) {
+      showCopyButtonFeedback(copyBtn, copyLabel, "Copied", 1500);
+    } else {
+      selectReplyTextElement(replyTextWrap);
+      showCopyButtonFeedback(copyBtn, copyLabel, "Press Ctrl+C", 2000);
+    }
+  });
+
+  actionsBar.appendChild(copyBtn);
+
+  let feedbackErrEl = null;
+  if (isServerHistoryMode() && conversationId && messageId) {
+    let currentVote = vote === "up" || vote === "down" ? vote : null;
+    let feedbackBusy = false;
+
+    const upBtn = document.createElement("button");
+    upBtn.type = "button";
+    upBtn.className = "feedback-btn feedback-up-btn";
+    upBtn.setAttribute("aria-label", "Helpful");
+    upBtn.title = "Helpful";
+    upBtn.innerHTML = `
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3H14z"/>
+        <path d="M7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/>
+      </svg>
+    `;
+
+    const downBtn = document.createElement("button");
+    downBtn.type = "button";
+    downBtn.className = "feedback-btn feedback-down-btn";
+    downBtn.setAttribute("aria-label", "Not helpful");
+    downBtn.title = "Not helpful";
+    downBtn.innerHTML = `
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3H10z"/>
+        <path d="M17 2h2.67A2.31 2.31 0 0 1 22 4v7a2.31 2.31 0 0 1-2.33 2H17"/>
+      </svg>
+    `;
+
+    feedbackErrEl = document.createElement("div");
+    feedbackErrEl.className = "feedback-error hidden";
+    feedbackErrEl.setAttribute("role", "alert");
+
+    const syncVoteUi = (selected) => {
+      upBtn.classList.toggle("is-selected", selected === "up");
+      upBtn.setAttribute("aria-pressed", String(selected === "up"));
+      downBtn.classList.toggle("is-selected", selected === "down");
+      downBtn.setAttribute("aria-pressed", String(selected === "down"));
+    };
+    syncVoteUi(currentVote);
+
+    const submitVote = async (nextVote) => {
+      if (feedbackBusy) return;
+      feedbackBusy = true;
+      upBtn.disabled = true;
+      downBtn.disabled = true;
+      feedbackErrEl.textContent = "";
+      feedbackErrEl.classList.add("hidden");
+
+      try {
+        const res = await apiFetch("/api/feedback", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            conversation_id: conversationId,
+            message_id: messageId,
+            vote: nextVote,
+          }),
+        });
+        if (res.status === 401) {
+          clearSessionToken();
+          resetRuntimeSessionToLogin();
+          return;
+        }
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          feedbackErrEl.textContent = errData.detail || "Unable to save feedback right now.";
+          feedbackErrEl.classList.remove("hidden");
+          syncVoteUi(currentVote);
+          return;
+        }
+        const saved = await res.json().catch(() => ({}));
+        currentVote = saved.vote === "up" || saved.vote === "down" ? saved.vote : nextVote;
+        syncVoteUi(currentVote);
+        const msgEntry = state.uiMessages.find((m) => m.id === messageId);
+        if (msgEntry) {
+          msgEntry.vote = currentVote;
+        }
+      } catch (err) {
+        feedbackErrEl.textContent = "Unable to save feedback right now.";
+        feedbackErrEl.classList.remove("hidden");
+        syncVoteUi(currentVote);
+      } finally {
+        feedbackBusy = false;
+        upBtn.disabled = false;
+        downBtn.disabled = false;
+      }
+    };
+
+    upBtn.addEventListener("click", () => submitVote("up"));
+    downBtn.addEventListener("click", () => submitVote("down"));
+    actionsBar.appendChild(upBtn);
+    actionsBar.appendChild(downBtn);
+  }
+
+  footer.appendChild(actionsBar);
+  return { footer, timeEl, feedbackErrEl };
+}
+
+function createStreamingAssistantRow() {
+  removeWelcomeSection();
+  const row = document.createElement("div");
+  row.className = "message-row assistant";
+  row.appendChild(createMarisAvatar());
+
+  const col = document.createElement("div");
+  col.className = "assistant-col";
+
+  const header = document.createElement("div");
+  header.className = "assistant-header";
+  const nameEl = document.createElement("span");
+  nameEl.className = "assistant-name";
+  nameEl.textContent = "MARIS";
+  header.appendChild(nameEl);
+  col.appendChild(header);
+
+  const bubble = document.createElement("div");
+  bubble.className = "assistant-bubble";
+
+  const replyTextWrap = document.createElement("div");
+  replyTextWrap.className = "assistant-reply-text is-streaming";
+  bubble.appendChild(replyTextWrap);
+  col.appendChild(bubble);
+  row.appendChild(col);
+
+  el.chatMessages.appendChild(row);
+  scrollChatToBottom({ force: false });
+
+  let finalized = false;
+
+  return {
+    row,
+    updateText(text) {
+      replyTextWrap.innerHTML = "";
+      replyTextWrap.appendChild(buildSanitizedMessageFragment(text));
+      scrollChatToBottom({ force: false });
+    },
+    finalize(
+      {
+        content,
+        recommendations = [],
+        referencedVoyages = [],
+        suggestedReplies = [],
+        timestamp = null,
+        createdAt = null,
+        conversationId = null,
+        messageId = null,
+        vote = null,
+      },
+      { persist = true, forceScroll = false } = {}
+    ) {
+      if (finalized) return;
+      finalized = true;
+      const isoTimestamp = createdAt || new Date().toISOString();
+      const timeStr = timestamp || formatMessageTimestamp(isoTimestamp);
+
+      if (messageId) {
+        row.setAttribute("data-message-id", String(messageId));
+      }
+      replyTextWrap.classList.remove("is-streaming");
+      replyTextWrap.innerHTML = "";
+      replyTextWrap.appendChild(buildSanitizedMessageFragment(content));
+
+      const cardsToRender =
+        recommendations && recommendations.length > 0
+          ? recommendations.map((r) => r.voyage)
+          : referencedVoyages || [];
+      const cardsRow = buildVoyageCardsRow(cardsToRender);
+      if (cardsRow) {
+        bubble.appendChild(cardsRow);
+      }
+
+      const { footer, timeEl, feedbackErrEl } = buildAssistantFooter({
+        content,
+        replyTextWrap,
+        timeStr,
+        conversationId,
+        messageId,
+        vote,
+      });
+      col.appendChild(footer);
+      if (feedbackErrEl) {
+        col.appendChild(feedbackErrEl);
+      }
+
+      scrollChatToBottom({ force: forceScroll });
+
+      if (persist) {
+        state.uiMessages.push({
+          id: messageId || null,
+          conversationId: conversationId || null,
+          role: "assistant",
+          content,
+          attachmentName: null,
+          recommendations: Array.isArray(recommendations) ? recommendations : [],
+          referencedVoyages: Array.isArray(referencedVoyages) ? referencedVoyages : [],
+          suggestedReplies: Array.isArray(suggestedReplies) ? suggestedReplies.map(String).slice(0, 3) : [],
+          timestamp: timeStr,
+          createdAt: isoTimestamp,
+          vote: vote || null,
+        });
+        if (!isServerHistoryMode()) {
+          syncActiveConversation({ touchTimestamp: true });
+        }
+      }
+      return { row, timeEl };
+    },
+    discard() {
+      if (!finalized && row.parentNode) {
+        row.remove();
+      }
+    },
+  };
+}
+
 function appendMessage(
   {
     role,
@@ -2265,228 +2811,22 @@ function appendMessage(
       recommendations && recommendations.length > 0
         ? recommendations.map((r) => r.voyage)
         : referencedVoyages || [];
-
-    if (cardsToRender.length > 0) {
-      const cardsRow = document.createElement("div");
-      cardsRow.className = "voyage-cards-row";
-
-      for (const v of cardsToRender) {
-        const cardBtn = document.createElement("button");
-        cardBtn.type = "button";
-        cardBtn.className = "voyage-mini-card";
-
-        const leftDiv = document.createElement("div");
-        leftDiv.className = "voyage-mini-left";
-
-        const tileDiv = document.createElement("div");
-        tileDiv.className = "voyage-sail-tile";
-        tileDiv.setAttribute("aria-hidden", "true");
-        tileDiv.innerHTML = `
-          <svg width="24" height="24" viewBox="0 0 36 36" fill="none">
-            <path d="M18 6L28 24H18V6Z" fill="var(--sail-primary)"/>
-            <path d="M16 10L9 24H16V10Z" fill="var(--sail-secondary)"/>
-            <path d="M6 26H30L27 29.5H9L6 26Z" fill="var(--sail-primary)"/>
-          </svg>
-        `;
-
-        const infoDiv = document.createElement("div");
-        infoDiv.className = "voyage-mini-info";
-
-        const titleDiv = document.createElement("div");
-        titleDiv.className = "voyage-mini-title";
-        titleDiv.textContent = v.voyage_name;
-
-        const subDiv = document.createElement("div");
-        subDiv.className = "voyage-mini-sub";
-        subDiv.textContent = `${v.duration} nights | From ${formatCurrency(v.price)} per guest`;
-
-        const metaDiv = document.createElement("div");
-        metaDiv.className = "voyage-mini-meta";
-        metaDiv.textContent = `${v.voyage_id} · ${v.destination} · ${v.yacht_name}`;
-
-        infoDiv.appendChild(titleDiv);
-        infoDiv.appendChild(subDiv);
-        infoDiv.appendChild(metaDiv);
-
-        leftDiv.appendChild(tileDiv);
-        leftDiv.appendChild(infoDiv);
-
-        const chevron = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-        chevron.setAttribute("class", "voyage-chevron");
-        chevron.setAttribute("width", "18");
-        chevron.setAttribute("height", "18");
-        chevron.setAttribute("viewBox", "0 0 24 24");
-        chevron.setAttribute("fill", "none");
-        chevron.setAttribute("stroke", "currentColor");
-        chevron.setAttribute("stroke-width", "2");
-        chevron.setAttribute("stroke-linecap", "round");
-        chevron.setAttribute("stroke-linejoin", "round");
-        chevron.setAttribute("aria-hidden", "true");
-        chevron.innerHTML = '<polyline points="9 18 15 12 9 6"></polyline>';
-
-        cardBtn.appendChild(leftDiv);
-        cardBtn.appendChild(chevron);
-
-        cardBtn.addEventListener("click", () => {
-          sendMessage(`Tell me the highlights and suite options for ${v.voyage_id} (${v.voyage_name}).`);
-        });
-        cardsRow.appendChild(cardBtn);
-      }
-
+    const cardsRow = buildVoyageCardsRow(cardsToRender);
+    if (cardsRow) {
       bubble.appendChild(cardsRow);
     }
 
     col.appendChild(bubble);
 
-    const footer = document.createElement("div");
-    footer.className = "assistant-footer";
-
-    const timeEl = document.createElement("span");
-    timeEl.className = "msg-time assistant-msg-time";
-    timeEl.textContent = timeStr;
-    timeSpanRef = timeEl;
-    footer.appendChild(timeEl);
-
-    const actionsBar = document.createElement("div");
-    actionsBar.className = "assistant-actions";
-
-    const copyBtn = document.createElement("button");
-    copyBtn.type = "button";
-    copyBtn.className = "copy-reply-btn";
-    copyBtn.setAttribute("aria-label", "Copy reply");
-    copyBtn.title = "Copy reply";
-    copyBtn.innerHTML = `
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-      </svg>
-    `;
-
-    const copyLabel = document.createElement("span");
-    copyLabel.className = "copy-reply-label hidden";
-    copyBtn.appendChild(copyLabel);
-
-    copyBtn.addEventListener("click", async () => {
-      const plain = toPlainTextReply(content);
-      let copied = false;
-      if (
-        typeof navigator !== "undefined" &&
-        navigator.clipboard &&
-        typeof navigator.clipboard.writeText === "function"
-      ) {
-        try {
-          await navigator.clipboard.writeText(plain);
-          copied = true;
-        } catch (err) {
-          copied = false;
-        }
-      }
-      if (copied) {
-        showCopyButtonFeedback(copyBtn, copyLabel, "Copied", 1500);
-      } else {
-        selectReplyTextElement(replyTextWrap);
-        showCopyButtonFeedback(copyBtn, copyLabel, "Press Ctrl+C", 2000);
-      }
+    const { footer, timeEl, feedbackErrEl } = buildAssistantFooter({
+      content,
+      replyTextWrap,
+      timeStr,
+      conversationId,
+      messageId,
+      vote,
     });
-
-    actionsBar.appendChild(copyBtn);
-
-    let feedbackErrEl = null;
-    if (isServerHistoryMode() && conversationId && messageId) {
-      let currentVote = vote === "up" || vote === "down" ? vote : null;
-      let feedbackBusy = false;
-
-      const upBtn = document.createElement("button");
-      upBtn.type = "button";
-      upBtn.className = "feedback-btn feedback-up-btn";
-      upBtn.setAttribute("aria-label", "Helpful");
-      upBtn.title = "Helpful";
-      upBtn.innerHTML = `
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3H14z"/>
-          <path d="M7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/>
-        </svg>
-      `;
-
-      const downBtn = document.createElement("button");
-      downBtn.type = "button";
-      downBtn.className = "feedback-btn feedback-down-btn";
-      downBtn.setAttribute("aria-label", "Not helpful");
-      downBtn.title = "Not helpful";
-      downBtn.innerHTML = `
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3H10z"/>
-          <path d="M17 2h2.67A2.31 2.31 0 0 1 22 4v7a2.31 2.31 0 0 1-2.33 2H17"/>
-        </svg>
-      `;
-
-      feedbackErrEl = document.createElement("div");
-      feedbackErrEl.className = "feedback-error hidden";
-      feedbackErrEl.setAttribute("role", "alert");
-
-      const syncVoteUi = (selected) => {
-        upBtn.classList.toggle("is-selected", selected === "up");
-        upBtn.setAttribute("aria-pressed", String(selected === "up"));
-        downBtn.classList.toggle("is-selected", selected === "down");
-        downBtn.setAttribute("aria-pressed", String(selected === "down"));
-      };
-      syncVoteUi(currentVote);
-
-      const submitVote = async (nextVote) => {
-        if (feedbackBusy) return;
-        feedbackBusy = true;
-        upBtn.disabled = true;
-        downBtn.disabled = true;
-        feedbackErrEl.textContent = "";
-        feedbackErrEl.classList.add("hidden");
-
-        try {
-          const res = await apiFetch("/api/feedback", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              conversation_id: conversationId,
-              message_id: messageId,
-              vote: nextVote,
-            }),
-          });
-          if (res.status === 401) {
-            clearSessionToken();
-            resetRuntimeSessionToLogin();
-            return;
-          }
-          if (!res.ok) {
-            const errData = await res.json().catch(() => ({}));
-            feedbackErrEl.textContent = errData.detail || "Unable to save feedback right now.";
-            feedbackErrEl.classList.remove("hidden");
-            syncVoteUi(currentVote);
-            return;
-          }
-          const saved = await res.json().catch(() => ({}));
-          currentVote = saved.vote === "up" || saved.vote === "down" ? saved.vote : nextVote;
-          syncVoteUi(currentVote);
-          const msgEntry = state.uiMessages.find((m) => m.id === messageId);
-          if (msgEntry) {
-            msgEntry.vote = currentVote;
-          }
-        } catch (err) {
-          feedbackErrEl.textContent = "Unable to save feedback right now.";
-          feedbackErrEl.classList.remove("hidden");
-          syncVoteUi(currentVote);
-        } finally {
-          feedbackBusy = false;
-          upBtn.disabled = false;
-          downBtn.disabled = false;
-        }
-      };
-
-      upBtn.addEventListener("click", () => submitVote("up"));
-      downBtn.addEventListener("click", () => submitVote("down"));
-      actionsBar.appendChild(upBtn);
-      actionsBar.appendChild(downBtn);
-    }
-
-    footer.appendChild(actionsBar);
+    timeSpanRef = timeEl;
     col.appendChild(footer);
     if (feedbackErrEl) {
       col.appendChild(feedbackErrEl);
@@ -2602,6 +2942,8 @@ async function loadGuestsDropdown() {
 }
 
 async function selectGuest(rcycId) {
+  stopVoiceRecognition({ abort: true });
+  hideVoiceError();
   const cleanId = (rcycId || "ANONYMOUS").trim().toUpperCase();
   if (state.guestListAvailable) {
     el.idLookupFeedback.classList.add("hidden");
@@ -2733,12 +3075,82 @@ function enterVisitorMode() {
   startNewConversation();
 }
 
-function resetPasswordToggle() {
-  el.loginPassword.type = "password";
+function syncPasswordToggleUI() {
+  const isVisible = Boolean(el.loginPassword && el.loginPassword.type === "text");
   if (el.togglePasswordBtn) {
-    el.togglePasswordBtn.textContent = "Show";
-    el.togglePasswordBtn.setAttribute("aria-label", "Show password");
-    el.togglePasswordBtn.setAttribute("aria-pressed", "false");
+    el.togglePasswordBtn.textContent = isVisible ? "Hide" : "Show";
+    el.togglePasswordBtn.setAttribute("aria-label", isVisible ? "Hide password" : "Show password");
+    el.togglePasswordBtn.setAttribute("aria-pressed", String(isVisible));
+  }
+}
+
+function resetPasswordToggle() {
+  if (el.loginPassword) {
+    el.loginPassword.type = "password";
+  }
+  syncPasswordToggleUI();
+}
+
+function setInputReadOnly(inputEl, isReadOnly) {
+  if (!inputEl) return;
+  inputEl.readOnly = Boolean(isReadOnly);
+  if (isReadOnly) {
+    if (typeof inputEl.setAttribute === "function") {
+      inputEl.setAttribute("readonly", "");
+    }
+  } else if (typeof inputEl.removeAttribute === "function") {
+    inputEl.removeAttribute("readonly");
+  }
+}
+
+function setLoginSubmitting(submitting) {
+  const isLoading = Boolean(submitting);
+  state.loginSubmitting = isLoading;
+  if (el.loginSubmitBtn) {
+    el.loginSubmitBtn.disabled = isLoading;
+    el.loginSubmitBtn.setAttribute("aria-busy", String(isLoading));
+  }
+  if (el.loginSpinner) {
+    el.loginSpinner.classList.toggle("hidden", !isLoading);
+  }
+  if (el.loginSubmitLabel) {
+    el.loginSubmitLabel.textContent = isLoading ? "Signing in..." : "Sign in";
+  } else if (el.loginSubmitBtn) {
+    el.loginSubmitBtn.textContent = isLoading ? "Signing in..." : "Sign in";
+  }
+  if (el.continueVisitorBtn) {
+    el.continueVisitorBtn.disabled = isLoading;
+  }
+  setInputReadOnly(el.loginCustomerId, isLoading);
+  setInputReadOnly(el.loginPassword, isLoading);
+}
+
+function showLoginError(msg = "") {
+  if (!el.loginError) return;
+  const text = String(msg || "");
+  el.loginError.textContent = text;
+  if (text) {
+    el.loginError.classList.remove("hidden");
+  } else {
+    el.loginError.classList.add("hidden");
+  }
+}
+
+function clearLoginForm({ clearCustomerId = true, clearError = true } = {}) {
+  if (clearCustomerId && el.infaLoginForm && typeof el.infaLoginForm.reset === "function") {
+    el.infaLoginForm.reset();
+  }
+  if (clearCustomerId && el.loginCustomerId) {
+    el.loginCustomerId.value = "";
+    el.loginCustomerId.defaultValue = "";
+  }
+  if (el.loginPassword) {
+    el.loginPassword.value = "";
+    el.loginPassword.defaultValue = "";
+  }
+  resetPasswordToggle();
+  if (clearError) {
+    showLoginError("");
   }
 }
 
@@ -2755,14 +3167,10 @@ function showLoginView(errorMsg = "") {
   el.demoFooter.classList.add("hidden");
   closeDataDrawer();
   closeHistoryDrawer();
-  resetPasswordToggle();
+  setLoginSubmitting(false);
+  clearLoginForm({ clearCustomerId: true, clearError: !errorMsg });
   closePopover();
-  if (errorMsg) {
-    el.loginError.textContent = errorMsg;
-    el.loginError.classList.remove("hidden");
-  } else {
-    el.loginError.classList.add("hidden");
-  }
+  showLoginError(errorMsg);
 }
 
 function hideLoginView() {
@@ -2770,7 +3178,7 @@ function hideLoginView() {
   el.workspaceMain.classList.remove("hidden");
   el.accountMenuBtn.classList.remove("hidden");
   el.catalogTriggerBtn.classList.remove("hidden");
-  el.loginError.classList.add("hidden");
+  showLoginError("");
   applySidebarOpenState(getSavedSidebarOpen(), { persist: false });
 }
 
@@ -3009,14 +3417,20 @@ async function openYourDetailsDrawer() {
 }
 
 function resetRuntimeSessionToLogin(errorMsg = "") {
+  stopVoiceRecognition({ abort: true });
+  hideVoiceError();
   clearFollowupIdleTimer();
   clearPendingAttachment();
   state.pendingSuggestedReplies = [];
   state.isVisitor = false;
+  state.loginSubmitting = false;
   closeDataDrawer();
   closeHistoryDrawer();
   state.me = null;
   state.rcycId = "";
+  state.bookings = [];
+  state.profile = ANONYMOUS_FALLBACK_PROFILE;
+  clearSessionToken();
   clearAllBrowserConversationData();
   showLoginView(errorMsg);
 }
@@ -3045,6 +3459,8 @@ function autoResizeMessageInput(textarea) {
 
 async function sendMessage(text, { focus = null } = {}) {
   if (state.busy) return;
+  stopVoiceRecognition({ abort: true });
+  hideVoiceError();
   const attached = focus ? null : state.pendingAttachment;
   const rawTrimmed = String(text ?? "").trim();
   if (!rawTrimmed && !attached) return;
@@ -3056,8 +3472,8 @@ async function sendMessage(text, { focus = null } = {}) {
   state.busy = true;
   el.sendBtn.disabled = true;
   if (el.attachFileBtn) el.attachFileBtn.disabled = true;
-  el.typingIndicator.classList.remove("is-idle");
-  el.typingIndicator.setAttribute("aria-hidden", "false");
+  if (el.voiceInputBtn) el.voiceInputBtn.disabled = true;
+  showTypingIndicator("MARIS is thinking...");
   hideChips({ clearPending: true });
   removeWelcomeSection();
   clearPendingAttachment();
@@ -3084,65 +3500,18 @@ async function sendMessage(text, { focus = null } = {}) {
 
   let nextSuggestedReplies = [];
   let shouldShowStartingChipsAfter = false;
+  let streamingRow = null;
 
-  try {
-    const bodyPayload =
-      state.mode === "informatica"
-        ? { message: messageText, history: state.history }
-        : { rcyc_id: state.rcycId, message: messageText, history: state.history };
-    if (serverMode && targetConvId) {
-      bodyPayload.conversation_id = targetConvId;
-    }
-    if (focus) {
-      bodyPayload.focus = focus;
-    }
-    if (attached) {
-      bodyPayload.attachment = {
-        name: attached.name,
-        mime_type: attached.mime_type,
-        data_base64: attached.data_base64,
-      };
-    }
-
-    const res = await apiFetch("/api/chat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(bodyPayload),
-    });
-
-    if (state.mode === "informatica" && res.status === 401) {
-      clearSessionToken();
-      resetRuntimeSessionToLogin();
-      return;
-    }
-    if (state.isVisitor && res.status === 429) {
-      const rateErr = await res.json().catch(() => ({}));
-      appendMessage({
-        role: "assistant",
-        content:
-          rateErr.detail ||
-          "You have reached the visitor chat limit of 20 messages per 10 minutes. Please wait a few minutes, or sign in for continued assistance from MARIS.",
-      });
-      return;
-    }
-    if (state.mode === "informatica" && res.status === 503) {
-      appendMessage({
-        role: "assistant",
-        content: "Your guest profile service is temporarily unavailable. Your session remains active—please try again in a moment.",
-      });
-      triggerTitleOnce();
-      return;
-    }
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-
+  const applyFinalChatResponse = (data, streamedTextFallback = "") => {
+    hideTypingIndicator();
+    const replyContent = data.reply ?? streamedTextFallback;
     const voyageIds = [
       ...(data.recommendations || []).map((r) => r.voyage.voyage_id),
       ...(data.referenced_voyages || []).map((v) => v.voyage_id),
     ];
 
     state.history.push({ role: "user", content: messageText, voyage_ids: [] });
-    state.history.push({ role: "assistant", content: data.reply, voyage_ids: voyageIds });
+    state.history.push({ role: "assistant", content: replyContent, voyage_ids: voyageIds });
 
     if (state.mode === "informatica") {
       renderEscalation(data.escalation);
@@ -3182,9 +3551,9 @@ async function sendMessage(text, { focus = null } = {}) {
       }
     }
 
-    appendMessage({
+    const msgPayload = {
       role: "assistant",
-      content: data.reply,
+      content: replyContent,
       recommendations: data.recommendations,
       referencedVoyages: data.referenced_voyages,
       suggestedReplies: nextSuggestedReplies,
@@ -3192,9 +3561,210 @@ async function sendMessage(text, { focus = null } = {}) {
       messageId: data.assistant_message_id || null,
       createdAt: data.assistant_created_at || null,
       vote: null,
-    });
+    };
+    if (streamingRow) {
+      streamingRow.finalize(msgPayload);
+    } else {
+      appendMessage(msgPayload);
+    }
     triggerTitleOnce();
+  };
+
+  try {
+    const bodyPayload =
+      state.mode === "informatica"
+        ? { message: messageText, history: state.history }
+        : { rcyc_id: state.rcycId, message: messageText, history: state.history };
+    if (serverMode && targetConvId) {
+      bodyPayload.conversation_id = targetConvId;
+    }
+    if (focus) {
+      bodyPayload.focus = focus;
+    }
+    if (attached) {
+      bodyPayload.attachment = {
+        name: attached.name,
+        mime_type: attached.mime_type,
+        data_base64: attached.data_base64,
+      };
+    }
+
+    let res = await apiFetch("/api/chat/stream", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+      },
+      body: JSON.stringify(bodyPayload),
+    });
+
+    if (res.status === 404 || res.status === 405) {
+      res = await apiFetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(bodyPayload),
+      });
+    }
+
+    if (state.mode === "informatica" && res.status === 401) {
+      hideTypingIndicator();
+      clearSessionToken();
+      resetRuntimeSessionToLogin();
+      return;
+    }
+    if (state.isVisitor && res.status === 429) {
+      hideTypingIndicator();
+      const rateErr = await res.json().catch(() => ({}));
+      appendMessage({
+        role: "assistant",
+        content:
+          rateErr.detail ||
+          "You have reached the visitor chat limit of 20 messages per 10 minutes. Please wait a few minutes, or sign in for continued assistance from MARIS.",
+      });
+      return;
+    }
+    if (state.mode === "informatica" && res.status === 503) {
+      hideTypingIndicator();
+      appendMessage({
+        role: "assistant",
+        content: "Your guest profile service is temporarily unavailable. Your session remains active—please try again in a moment.",
+      });
+      triggerTitleOnce();
+      return;
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+    const contentType =
+      res.headers && typeof res.headers.get === "function"
+        ? String(res.headers.get("content-type") || "")
+        : "";
+    const isEventStream =
+      contentType.includes("text/event-stream") &&
+      res.body &&
+      typeof res.body.getReader === "function";
+
+    if (!isEventStream) {
+      const data = await res.json();
+      applyFinalChatResponse(data);
+      return;
+    }
+
+    const reader = res.body.getReader();
+    const decoder = typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8") : null;
+    let sseBuffer = "";
+    let streamedText = "";
+    let finalPayload = null;
+    let streamError = null;
+
+    const processSseBlock = (blockText) => {
+      const lines = blockText.split("\n");
+      let eventName = "message";
+      const dataLines = [];
+      for (const rawLine of lines) {
+        if (!rawLine || rawLine.startsWith(":")) continue;
+        if (rawLine.startsWith("event:")) {
+          eventName = rawLine.slice(6).trim();
+        } else if (rawLine.startsWith("data:")) {
+          const val = rawLine.slice(5);
+          dataLines.push(val.startsWith(" ") ? val.slice(1) : val);
+        }
+      }
+      if (dataLines.length === 0) return;
+      const rawData = dataLines.join("\n");
+      let parsed = null;
+      try {
+        parsed = JSON.parse(rawData);
+      } catch (err) {
+        parsed = rawData;
+      }
+
+      if (eventName === "status") {
+        if (!streamingRow) {
+          showTypingIndicator("MARIS is thinking...");
+        }
+      } else if (eventName === "delta") {
+        const deltaText =
+          parsed && typeof parsed === "object"
+            ? String(parsed.text || "")
+            : String(parsed || "");
+        if (deltaText) {
+          if (!streamingRow) {
+            hideTypingIndicator();
+            streamingRow = createStreamingAssistantRow();
+          }
+          streamedText += deltaText;
+          streamingRow.updateText(streamedText);
+        }
+      } else if (eventName === "done") {
+        finalPayload = parsed;
+      } else if (eventName === "error") {
+        streamError = parsed;
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        const chunkText = decoder
+          ? decoder.decode(value, { stream: !done })
+          : String(value);
+        sseBuffer += chunkText.replace(/\r\n/g, "\n");
+      } else if (done && decoder) {
+        sseBuffer += decoder.decode().replace(/\r\n/g, "\n");
+      }
+
+      let sepIdx = sseBuffer.indexOf("\n\n");
+      while (sepIdx !== -1) {
+        const block = sseBuffer.slice(0, sepIdx);
+        sseBuffer = sseBuffer.slice(sepIdx + 2);
+        if (block.trim()) {
+          processSseBlock(block);
+        }
+        sepIdx = sseBuffer.indexOf("\n\n");
+      }
+
+      if (done) {
+        if (sseBuffer.trim()) {
+          processSseBlock(sseBuffer.trim());
+          sseBuffer = "";
+        }
+        break;
+      }
+    }
+
+    if (streamError) {
+      if (streamingRow) {
+        streamingRow.discard();
+        streamingRow = null;
+      }
+      hideTypingIndicator();
+      if (state.mode === "informatica" && streamError.status_code === 401) {
+        clearSessionToken();
+        resetRuntimeSessionToLogin();
+        return;
+      }
+      if (state.mode === "informatica" && streamError.status_code === 503) {
+        appendMessage({
+          role: "assistant",
+          content: "Your guest profile service is temporarily unavailable. Your session remains active—please try again in a moment.",
+        });
+        triggerTitleOnce();
+        return;
+      }
+      throw new Error(streamError.detail || "Stream error");
+    }
+
+    if (!finalPayload) {
+      throw new Error("Stream closed before completion");
+    }
+
+    applyFinalChatResponse(finalPayload, streamedText);
   } catch (err) {
+    if (streamingRow) {
+      streamingRow.discard();
+      streamingRow = null;
+    }
+    hideTypingIndicator();
     appendMessage({
       role: "assistant",
       content: "We apologize—MARIS encountered a brief connection issue. Please try again in a moment.",
@@ -3204,8 +3774,8 @@ async function sendMessage(text, { focus = null } = {}) {
     state.busy = false;
     el.sendBtn.disabled = false;
     if (el.attachFileBtn) el.attachFileBtn.disabled = false;
-    el.typingIndicator.classList.add("is-idle");
-    el.typingIndicator.setAttribute("aria-hidden", "true");
+    if (el.voiceInputBtn) el.voiceInputBtn.disabled = false;
+    hideTypingIndicator();
     scrollChatToBottom({ force: false });
     if (shouldShowStartingChipsAfter) {
       showStartingChips();
@@ -3414,7 +3984,6 @@ if (el.popoverVisitorSignInBtn) {
       // Ignore network error on visitor sign-in transition
     }
     clearSessionToken();
-    el.loginPassword.value = "";
     resetRuntimeSessionToLogin();
   });
 }
@@ -3429,16 +3998,15 @@ el.popoverLogoutBtn.addEventListener("click", async (e) => {
     // Ignore network error on logout cleanup
   }
   clearSessionToken();
-  el.loginPassword.value = "";
   resetRuntimeSessionToLogin();
 });
 
 if (el.continueVisitorBtn) {
   el.continueVisitorBtn.addEventListener("click", async () => {
-    if (el.continueVisitorBtn.disabled) return;
+    if (state.loginSubmitting || el.continueVisitorBtn.disabled) return;
     el.continueVisitorBtn.disabled = true;
     if (el.loginSubmitBtn) el.loginSubmitBtn.disabled = true;
-    el.loginError.classList.add("hidden");
+    showLoginError("");
 
     try {
       const res = await fetch("/api/visitor", {
@@ -3447,17 +4015,16 @@ if (el.continueVisitorBtn) {
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok || body.role !== "visitor") {
-        el.loginError.textContent = body.detail || "Unable to start guest browsing right now.";
-        el.loginError.classList.remove("hidden");
+        showLoginError(body.detail || "Unable to start guest browsing right now.");
         return;
       }
       if (body.token) {
         setSessionToken(body.token);
       }
+      clearLoginForm({ clearCustomerId: true, clearError: true });
       enterVisitorMode();
     } catch (err) {
-      el.loginError.textContent = "Unable to connect to guest browsing service.";
-      el.loginError.classList.remove("hidden");
+      showLoginError("Unable to connect to guest browsing service.");
     } finally {
       el.continueVisitorBtn.disabled = false;
       if (el.loginSubmitBtn) el.loginSubmitBtn.disabled = false;
@@ -3469,67 +4036,123 @@ if (el.togglePasswordBtn) {
   el.togglePasswordBtn.addEventListener("click", () => {
     const showing = el.loginPassword.type === "text";
     el.loginPassword.type = showing ? "password" : "text";
-    el.togglePasswordBtn.textContent = showing ? "Show" : "Hide";
-    el.togglePasswordBtn.setAttribute("aria-label", showing ? "Show password" : "Hide password");
-    el.togglePasswordBtn.setAttribute("aria-pressed", String(!showing));
+    syncPasswordToggleUI();
   });
 }
 
 el.infaLoginForm.addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (state.loginSubmitting) return;
   const customerId = el.loginCustomerId.value.trim();
-  const password = el.loginPassword.value;
+  let password = el.loginPassword.value;
   if (!customerId || !password) return;
 
-  el.loginSubmitBtn.disabled = true;
-  if (el.continueVisitorBtn) el.continueVisitorBtn.disabled = true;
-  el.loginSubmitBtn.textContent = "Signing in...";
-  el.loginError.classList.add("hidden");
+  setLoginSubmitting(true);
+  showLoginError("");
 
-  try {
+  let timedOut = false;
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  let timeoutId = null;
+
+  const timeoutPromise = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      if (controller) {
+        try {
+          controller.abort();
+        } catch (abortErr) {
+          // Ignore abort error
+        }
+      }
+      const timeoutErr = new Error("Sign-in timed out");
+      timeoutErr.name = "TimeoutError";
+      reject(timeoutErr);
+    }, LOGIN_TIMEOUT_MS);
+  });
+
+  const failAndFocusPassword = (msg) => {
+    setLoginSubmitting(false);
+    if (el.loginPassword) {
+      el.loginPassword.value = "";
+      el.loginPassword.defaultValue = "";
+    }
+    showLoginError(msg);
+    if (el.loginPassword && typeof el.loginPassword.focus === "function") {
+      el.loginPassword.focus();
+    }
+  };
+
+  const executeSignIn = async () => {
     const res = await fetch("/api/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       credentials: "same-origin",
+      signal: controller ? controller.signal : undefined,
       body: JSON.stringify({ customer_id: customerId, password }),
     });
+    password = "";
+    if (timedOut) return;
+
     const body = await res.json().catch(() => ({}));
+    if (timedOut) return;
+
     if (!res.ok) {
-      el.loginError.textContent = body.detail || "Invalid ID or password.";
-      el.loginError.classList.remove("hidden");
+      const fallbackMsg = res.status === 503
+        ? "Customer sign-in service temporarily unavailable."
+        : "Invalid ID or password.";
+      failAndFocusPassword(body.detail || fallbackMsg);
       return;
     }
 
     if (body.token) {
       setSessionToken(body.token);
     }
-    el.loginPassword.value = "";
-    const meRes = await apiFetch("/api/me");
+    const meRes = await apiFetch("/api/me", {
+      signal: controller ? controller.signal : undefined,
+    });
+    if (timedOut) return;
+
     if (meRes.status === 401) {
       clearSessionToken();
-      el.loginError.textContent = "Session expired or invalid. Please sign in again.";
-      el.loginError.classList.remove("hidden");
+      failAndFocusPassword("Session expired or invalid. Please sign in again.");
       return;
     }
     if (!meRes.ok) {
       const meErr = await meRes.json().catch(() => ({}));
-      el.loginError.textContent = meErr.detail || "Unable to load profile.";
-      el.loginError.classList.remove("hidden");
+      failAndFocusPassword(meErr.detail || "Unable to load profile.");
       return;
     }
     const me = await meRes.json();
+    if (timedOut) return;
+
+    clearLoginForm({ clearCustomerId: true, clearError: true });
+    setLoginSubmitting(false);
     configureInformaticaChrome();
     hideLoginView();
     renderEscalation(null);
     renderInformaticaMe(me);
     await renderInformaticaWelcome(me, { isFreshLogin: true });
+  };
+
+  try {
+    await Promise.race([executeSignIn(), timeoutPromise]);
   } catch (err) {
-    el.loginError.textContent = "Unable to connect to sign-in service.";
-    el.loginError.classList.remove("hidden");
+    password = "";
+    if (timedOut || (err && (err.name === "TimeoutError" || err.name === "AbortError"))) {
+      setLoginSubmitting(false);
+      showLoginError("Sign-in is taking longer than expected. Please try again.");
+    } else {
+      failAndFocusPassword("Unable to connect to sign-in service.");
+    }
   } finally {
-    el.loginSubmitBtn.disabled = false;
-    if (el.continueVisitorBtn) el.continueVisitorBtn.disabled = false;
-    el.loginSubmitBtn.textContent = "Sign in";
+    password = "";
+    if (timeoutId !== null) {
+      clearTimeout(timeoutId);
+      timeoutId = null;
+    }
+    if (state.loginSubmitting) {
+      setLoginSubmitting(false);
+    }
   }
 });
 
@@ -3599,11 +4222,12 @@ function initMobileDetailsState() {
 
 window.addEventListener("resize", initMobileDetailsState);
 
-// File Attachment Controls
+// File Attachment & Voice Dictation Controls
 if (el.attachFileBtn && el.fileAttachInput) {
   el.attachFileBtn.addEventListener("click", () => {
     if (state.busy) return;
     hideAttachmentError();
+    hideVoiceError();
     el.fileAttachInput.value = "";
     el.fileAttachInput.click();
   });
@@ -3618,6 +4242,12 @@ if (el.attachFileBtn && el.fileAttachInput) {
 if (el.removeAttachmentBtn) {
   el.removeAttachmentBtn.addEventListener("click", () => {
     clearPendingAttachment();
+  });
+}
+
+if (el.voiceInputBtn) {
+  el.voiceInputBtn.addEventListener("click", () => {
+    toggleVoiceRecognition();
   });
 }
 
@@ -3652,6 +4282,10 @@ if (el.messageInput) {
     }
   });
   el.messageInput.addEventListener("input", () => {
+    hideVoiceError();
+    if (state.voiceListening) {
+      dictationBaseText = el.messageInput.value;
+    }
     autoResizeMessageInput(el.messageInput);
     if (!hasSentUserMessage()) return;
     hideChips({ clearPending: false });

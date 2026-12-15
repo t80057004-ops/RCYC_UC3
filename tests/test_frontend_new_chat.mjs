@@ -13,9 +13,11 @@ function createElementStub(tagName = "div", id = "") {
     id,
     type: "",
     value: "",
+    defaultValue: "",
     textContent: "",
     _innerHTML: "",
     disabled: false,
+    readOnly: false,
     tabIndex: 0,
     scrollTop: 0,
     scrollHeight: 40,
@@ -26,6 +28,7 @@ function createElementStub(tagName = "div", id = "") {
     style: {},
     parentNode: null,
     attributes: attrs,
+    reset() {},
     classList: {
       add(...names) {
         for (const n of names) classSet.add(n);
@@ -101,6 +104,9 @@ function createElementStub(tagName = "div", id = "") {
     getAttribute(k) {
       return attrs.has(String(k)) ? attrs.get(String(k)) : null;
     },
+    removeAttribute(k) {
+      attrs.delete(String(k));
+    },
     addEventListener(type, fn) {
       if (!listeners.has(type)) listeners.set(type, []);
       listeners.get(type).push(fn);
@@ -161,8 +167,12 @@ function matchesSelector(node, selector) {
 function buildSandbox({
   clipboardImpl,
   mode = "mock",
+  authenticated = true,
   initialConversations = [],
   initialMessagesByConv = {},
+  loginHandler = null,
+  streamMode = "sse",
+  speechRecognitionMode = "supported",
 } = {}) {
   const html = fs.readFileSync("frontend/index.html", "utf8");
   const tagMatches = [...html.matchAll(/<([a-zA-Z0-9-]+)\b([^>]*\bid="([^"]+)"[^>]*)>/g)];
@@ -178,7 +188,11 @@ function buildSandbox({
     if (classMatch && classMatch[1]) {
       stub.className = classMatch[1];
     }
-    for (const am of attrsStr.matchAll(/\b(aria-[a-z-]+)="([^"]*)"/g)) {
+    const typeMatch = attrsStr.match(/\btype="([^"]*)"/);
+    if (typeMatch && typeMatch[1]) {
+      stub.type = typeMatch[1];
+    }
+    for (const am of attrsStr.matchAll(/\b(aria-[a-z-]+|autocomplete|role)="([^"]*)"/g)) {
       stub.setAttribute(am[1], am[2]);
     }
     if (htmlTag === "input") {
@@ -187,13 +201,33 @@ function buildSandbox({
     elementsById.set(id, stub);
     rootBody.appendChild(stub);
   }
+  const submitLabelStub = elementsById.get("loginSubmitLabel");
+  if (submitLabelStub) submitLabelStub.textContent = "Sign in";
+  const toggleBtnStub = elementsById.get("togglePasswordBtn");
+  if (toggleBtnStub) toggleBtnStub.textContent = "Show";
+  const typingTextStub = elementsById.get("typingIndicatorText");
+  if (typingTextStub) typingTextStub.textContent = "MARIS is thinking...";
+  const loginFormStub = elementsById.get("infaLoginForm");
+  if (loginFormStub) {
+    loginFormStub.reset = () => {
+      const idEl = elementsById.get("loginCustomerId");
+      const pwEl = elementsById.get("loginPassword");
+      if (idEl) idEl.value = "";
+      if (pwEl) pwEl.value = "";
+    };
+  }
 
   const chatCalls = [];
   const feedbackCalls = [];
+  const loginCalls = [];
   const fetchUrls = [];
   let holdChatResolve = null;
+  let streamControllerRef = null;
+  let streamResponseData = null;
+  let lastRecognitionInstance = null;
   let clipboardSelectionCount = 0;
   let feedbackShouldFail = false;
+  let isAuthed = mode === "informatica" && authenticated;
   let focusedEl = null;
   let serverConvs = initialConversations.map((c) => ({ ...c }));
   const serverMsgs = new Map(
@@ -291,7 +325,7 @@ function buildSandbox({
 
   const storageMap = new Map();
   const sessionMap = new Map();
-  if (mode === "informatica") {
+  if (isAuthed) {
     sessionMap.set("maris_session_token:v1", "test.token.sig");
   }
 
@@ -330,6 +364,52 @@ function buildSandbox({
     matchMedia: () => ({ matches: false, addEventListener() {} }),
   };
 
+  if (speechRecognitionMode !== "unsupported") {
+    class FakeSpeechRecognition {
+      constructor() {
+        this.continuous = false;
+        this.interimResults = false;
+        this.maxAlternatives = 1;
+        this.lang = "";
+        this.started = false;
+        this.stopped = false;
+        this.aborted = false;
+        this.onstart = null;
+        this.onresult = null;
+        this.onerror = null;
+        this.onend = null;
+        lastRecognitionInstance = this;
+      }
+      start() {
+        this.started = true;
+        if (typeof this.onstart === "function") this.onstart();
+      }
+      stop() {
+        this.stopped = true;
+        if (typeof this.onend === "function") this.onend();
+      }
+      abort() {
+        this.aborted = true;
+        if (typeof this.onend === "function") this.onend();
+      }
+      emitResults(resultsList) {
+        if (typeof this.onresult === "function") {
+          this.onresult({ results: resultsList });
+        }
+      }
+      emitError(error) {
+        if (typeof this.onerror === "function") {
+          this.onerror({ error });
+        }
+      }
+    }
+    if (speechRecognitionMode === "webkit") {
+      windowStub.webkitSpeechRecognition = FakeSpeechRecognition;
+    } else {
+      windowStub.SpeechRecognition = FakeSpeechRecognition;
+    }
+  }
+
   class FakeFileReader {
     constructor() {
       this.result = null;
@@ -356,13 +436,27 @@ function buildSandbox({
         ok: true,
         status: 200,
         json: async () => ({
-          authenticated: mode === "informatica",
-          role: mode === "informatica" ? "guest" : null,
+          authenticated: isAuthed,
+          role: isAuthed ? "guest" : null,
           data_provider: mode,
         }),
       };
     }
+    if (url === "/api/login") {
+      const loginBody = JSON.parse(options.body || "{}");
+      loginCalls.push(loginBody);
+      if (typeof loginHandler === "function") {
+        const customResp = await loginHandler(loginBody, options);
+        if (customResp && customResp.ok) isAuthed = true;
+        return customResp;
+      }
+      isAuthed = true;
+      return { ok: true, status: 200, json: async () => ({ authenticated: true, token: "test.token.sig" }) };
+    }
     if (url === "/api/me") {
+      if (!isAuthed) {
+        return { ok: false, status: 401, json: async () => ({ detail: "Not authenticated" }) };
+      }
       return {
         ok: true,
         status: 200,
@@ -378,6 +472,7 @@ function buildSandbox({
       };
     }
     if (url === "/api/logout") {
+      isAuthed = false;
       return { ok: true, status: 200, json: async () => ({ authenticated: false }) };
     }
     if (url === "/api/conversations" || url.startsWith("/api/conversations?q=")) {
@@ -475,6 +570,139 @@ function buildSandbox({
     if (url === "/api/conversations/title") {
       return { ok: true, status: 200, json: async () => ({ title: "Dining inquiry" }) };
     }
+    if (url === "/api/chat/stream") {
+      if (streamMode === "fallback_404") {
+        return { ok: false, status: 404, json: async () => ({ detail: "Not Found" }) };
+      }
+      const body = JSON.parse(options.body || "{}");
+      chatCalls.push(body);
+      const encoder = new TextEncoder();
+      const formatSse = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+      const isGreet = /^\s*(hi|hello|hey|good morning)/i.test(body.message) && !body.attachment;
+      const nowIso = new Date().toISOString();
+      const convId = body.conversation_id || `conv_${chatCalls.length}`;
+      const replyText = isGreet
+        ? "Hello, Eleanor. What would you like to explore today?"
+        : `Reply for **${body.message}**`;
+      const userMsgId = `msg_u_${chatCalls.length}`;
+      const asstMsgId = `msg_a_${chatCalls.length}`;
+
+      const buildFinalResponse = (overrideReply = replyText) => ({
+        reply: overrideReply,
+        guest_profile: {
+          rcyc_id: "RCYC-1001",
+          first_name: "Eleanor",
+          last_name: "Vance",
+          loyalty_tier: "Gold",
+          guest_status: "returning",
+          personalization_consent: true,
+        },
+        bookings: [],
+        recommendations: [],
+        referenced_voyages: [],
+        suggested_replies: ["Best voyage for me", "My bookings"],
+        escalation: { escalated: false },
+        llm_provider_used: "rule_based",
+        ...(mode === "informatica"
+          ? {
+              conversation_id: convId,
+              conversation_title: body.message.split(/\s+/).slice(0, 6).join(" "),
+              user_message_id: userMsgId,
+              assistant_message_id: asstMsgId,
+              user_created_at: nowIso,
+              assistant_created_at: nowIso,
+            }
+          : {}),
+      });
+
+      if (body.message === "HOLD_REPLY") {
+        return new Promise((resolve) => {
+          holdChatResolve = () => {
+            const respObj = buildFinalResponse("Held reply");
+            const sseText =
+              formatSse("status", { status: "thinking" }) +
+              formatSse("delta", { text: "Held " }) +
+              formatSse("delta", { text: "reply" }) +
+              formatSse("done", respObj);
+            resolve({
+              ok: true,
+              status: 200,
+              headers: new Headers({ "Content-Type": "text/event-stream" }),
+              body: new ReadableStream({
+                start(controller) {
+                  controller.enqueue(encoder.encode(sseText));
+                  controller.close();
+                },
+              }),
+            });
+          };
+        });
+      }
+
+      if (body.message === "CONTROLLED_STREAM") {
+        streamResponseData = buildFinalResponse("Evrima offers **The Dining Room**.");
+        const stream = new ReadableStream({
+          start(controller) {
+            streamControllerRef = {
+              pushStatus: (status = "thinking") =>
+                controller.enqueue(encoder.encode(formatSse("status", { status }))),
+              pushDelta: (text) =>
+                controller.enqueue(encoder.encode(formatSse("delta", { text }))),
+              pushDone: (extra = {}) => {
+                controller.enqueue(
+                  encoder.encode(formatSse("done", { ...streamResponseData, ...extra }))
+                );
+                controller.close();
+              },
+              pushError: (errPayload) => {
+                controller.enqueue(encoder.encode(formatSse("error", errPayload)));
+                controller.close();
+              },
+            };
+            streamControllerRef.pushStatus("thinking");
+          },
+        });
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "Content-Type": "text/event-stream" }),
+          body: stream,
+        };
+      }
+
+      if (mode === "informatica") {
+        if (!serverConvs.some((c) => c.id === convId)) {
+          serverConvs.unshift({
+            id: convId,
+            title: body.message.split(/\s+/).slice(0, 6).join(" "),
+            created_at: nowIso,
+            updated_at: nowIso,
+          });
+        }
+        const arr = serverMsgs.get(convId) || [];
+        arr.push({ id: userMsgId, role: "user", text: body.message, created_at: nowIso, vote: null });
+        arr.push({ id: asstMsgId, role: "assistant", text: replyText, created_at: nowIso, vote: null });
+        serverMsgs.set(convId, arr);
+      }
+
+      const doneData = buildFinalResponse(replyText);
+      const mid = Math.max(1, Math.floor(replyText.length / 2));
+      const sseStream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(formatSse("status", { status: "thinking" })));
+          controller.enqueue(encoder.encode(formatSse("delta", { text: replyText.slice(0, mid) })));
+          controller.enqueue(encoder.encode(formatSse("delta", { text: replyText.slice(mid) })));
+          controller.enqueue(encoder.encode(formatSse("done", doneData)));
+          controller.close();
+        },
+      });
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "Content-Type": "text/event-stream" }),
+        body: sseStream,
+      };
+    }
     if (url === "/api/chat") {
       const body = JSON.parse(options.body || "{}");
       chatCalls.push(body);
@@ -547,17 +775,31 @@ function buildSandbox({
     return { ok: true, status: 200, json: async () => ({}) };
   }
 
+  const scheduledTimeouts = [];
+  const wrappedSetTimeout = (fn, ms, ...args) => {
+    const id = setTimeout(fn, ms, ...args);
+    scheduledTimeouts.push({ id, ms, fn });
+    return id;
+  };
+  const wrappedClearTimeout = (id) => {
+    clearTimeout(id);
+  };
+
   const context = {
     window: windowStub,
     document: documentStub,
     navigator: { clipboard: clipboardImpl },
     FileReader: FakeFileReader,
     fetch: fakeFetch,
+    AbortController,
     Headers,
     URLSearchParams,
+    TextDecoder,
+    TextEncoder,
+    ReadableStream,
     console,
-    setTimeout,
-    clearTimeout,
+    setTimeout: wrappedSetTimeout,
+    clearTimeout: wrappedClearTimeout,
     Map,
     Set,
     Date,
@@ -568,6 +810,7 @@ function buildSandbox({
   vm.runInNewContext(code, context, { filename: "frontend/app.js" });
 
   return {
+    html,
     elementsById,
     documentStub,
     windowStub,
@@ -575,12 +818,16 @@ function buildSandbox({
     sessionMap,
     chatCalls,
     feedbackCalls,
+    loginCalls,
     fetchUrls,
+    scheduledTimeouts,
     setFeedbackShouldFail: (v) => {
       feedbackShouldFail = Boolean(v);
     },
     getFocusedEl: () => focusedEl,
     releaseHold: () => holdChatResolve && holdChatResolve(),
+    getStreamController: () => streamControllerRef,
+    getLastRecognition: () => lastRecognitionInstance,
     getSelectionCount: () => clipboardSelectionCount,
   };
 }
@@ -915,7 +1162,7 @@ async function run() {
   assert.ok(sbInfa.fetchUrls.some((f) => f.url === "/api/conversations?q=nomatchxyz"));
   assert.equal(histList.querySelector(".history-empty").textContent, "No matching conversations.");
 
-  // Sign out wipes conversation storage keys & UI state
+  // Sign out wipes conversation storage keys & UI state and resets login form
   sbInfa.storageMap.set("maris_conversations:v1:1000000092615", "stale");
   sbInfa.storageMap.set("maris_active_conv:v1:1000000092615", "c_today");
   sbInfa.elementsById.get("popoverLogoutBtn").click();
@@ -924,8 +1171,362 @@ async function run() {
   assert.equal(sbInfa.storageMap.has("maris_conversations:v1:1000000092615"), false);
   assert.equal(sbInfa.storageMap.has("maris_active_conv:v1:1000000092615"), false);
   assert.equal(sbInfa.elementsById.get("historyList").children.length, 0);
+  assert.equal(sbInfa.elementsById.get("loginCustomerId").value, "");
+  assert.equal(sbInfa.elementsById.get("loginPassword").value, "");
+  assert.equal(sbInfa.elementsById.get("loginPassword").type, "password");
 
-  console.log("PASS: Frontend welcome cards, timestamps, smart scroll, profile popover, grouped history, rename/delete/search, feedback, sign-out cleanup & copy fallback tests");
+  // 5. Informatica Login Screen: autocomplete attrs, Show/Hide toggle, loading readonly/spinner, double-submit guard, failure focus, 15s timeout, sign-out & reload reset
+  let nextLoginMode = "hold";
+  let resolveHeldLogin = null;
+  const sbLogin = buildSandbox({
+    mode: "informatica",
+    authenticated: false,
+    clipboardImpl: { writeText: async () => {} },
+    loginHandler: async () => {
+      if (nextLoginMode === "hold") {
+        return new Promise((resolve) => {
+          resolveHeldLogin = resolve;
+        });
+      }
+      if (nextLoginMode === "401") {
+        return { ok: false, status: 401, json: async () => ({ detail: "Invalid ID or password." }) };
+      }
+      if (nextLoginMode === "503") {
+        return {
+          ok: false,
+          status: 503,
+          json: async () => ({ detail: "Customer sign-in service temporarily unavailable." }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ authenticated: true, token: "fresh.jwt.sig" }) };
+    },
+  });
+  await flush();
+
+  const loginForm = sbLogin.elementsById.get("infaLoginForm");
+  const idInput = sbLogin.elementsById.get("loginCustomerId");
+  const pwInput = sbLogin.elementsById.get("loginPassword");
+  const toggleBtn = sbLogin.elementsById.get("togglePasswordBtn");
+  const submitBtn = sbLogin.elementsById.get("loginSubmitBtn");
+  const spinnerEl = sbLogin.elementsById.get("loginSpinner");
+  const submitLabel = sbLogin.elementsById.get("loginSubmitLabel");
+  const errEl = sbLogin.elementsById.get("loginError");
+  const loginView = sbLogin.elementsById.get("infaLoginView");
+  const wsMain = sbLogin.elementsById.get("workspaceMain");
+
+  // Markup/ARIA assertions
+  assert.equal(loginView.classList.contains("hidden"), false, "Login screen visible when unauthenticated");
+  assert.equal(idInput.getAttribute("autocomplete"), "off");
+  assert.equal(pwInput.getAttribute("autocomplete"), "current-password");
+  assert.equal(errEl.getAttribute("role"), "alert");
+  assert.ok(
+    /<form[^>]*id="infaLoginForm"[\s\S]*id="loginCustomerId"[\s\S]*id="loginPassword"[\s\S]*id="loginSubmitBtn"[\s\S]*<\/form>/.test(
+      sbLogin.html
+    ),
+    "Customer ID, password, and Sign in button must be inside #infaLoginForm"
+  );
+
+  // Show/Hide toggle updates type, text, aria-label, aria-pressed
+  assert.equal(pwInput.type, "password");
+  assert.equal(toggleBtn.textContent, "Show");
+  assert.equal(toggleBtn.getAttribute("aria-label"), "Show password");
+  assert.equal(toggleBtn.getAttribute("aria-pressed"), "false");
+  toggleBtn.click();
+  assert.equal(pwInput.type, "text");
+  assert.equal(toggleBtn.textContent, "Hide");
+  assert.equal(toggleBtn.getAttribute("aria-label"), "Hide password");
+  assert.equal(toggleBtn.getAttribute("aria-pressed"), "true");
+
+  // Loading state: values stay intact, inputs become readonly (not disabled), spinner visible, toggle unchanged, double-submit blocked
+  idInput.value = "1000000092615";
+  pwInput.value = "wrong-pass";
+  nextLoginMode = "hold";
+  loginForm.dispatchEvent({ type: "submit" });
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(idInput.value, "1000000092615", "Customer ID must stay visible while waiting");
+  assert.equal(pwInput.value, "wrong-pass", "Password must stay in field while waiting");
+  assert.equal(idInput.readOnly, true);
+  assert.equal(pwInput.readOnly, true);
+  assert.equal(idInput.disabled, false);
+  assert.equal(pwInput.disabled, false);
+  assert.equal(submitBtn.disabled, true);
+  assert.equal(submitLabel.textContent, "Signing in...");
+  assert.equal(spinnerEl.classList.contains("hidden"), false, "Spinner should be visible while signing in");
+  assert.equal(pwInput.type, "text", "Show/Hide toggle state must remain unchanged while loading");
+  assert.equal(toggleBtn.getAttribute("aria-pressed"), "true");
+
+  // Second submit while loading must be ignored
+  loginForm.dispatchEvent({ type: "submit" });
+  assert.equal(sbLogin.loginCalls.length, 1, "Double submit must be prevented");
+
+  // Resolve as 401 failure: re-enables form, keeps ID, clears only password, focuses password, shows generic error
+  resolveHeldLogin({ ok: false, status: 401, json: async () => ({ detail: "Invalid ID or password." }) });
+  await flush();
+  assert.equal(idInput.value, "1000000092615");
+  assert.equal(pwInput.value, "");
+  assert.equal(idInput.readOnly, false);
+  assert.equal(pwInput.readOnly, false);
+  assert.equal(submitBtn.disabled, false);
+  assert.equal(submitLabel.textContent, "Sign in");
+  assert.equal(spinnerEl.classList.contains("hidden"), true);
+  assert.equal(errEl.classList.contains("hidden"), false);
+  assert.equal(errEl.textContent, "Invalid ID or password.");
+  assert.equal(sbLogin.getFocusedEl(), pwInput, "Failure must move focus to password field");
+
+  // 503 failure keeps ID, clears password, shows 503 detail
+  nextLoginMode = "503";
+  pwInput.value = "demo-pass";
+  loginForm.dispatchEvent({ type: "submit" });
+  await flush();
+  assert.equal(idInput.value, "1000000092615");
+  assert.equal(pwInput.value, "");
+  assert.equal(errEl.textContent, "Customer sign-in service temporarily unavailable.");
+  assert.equal(sbLogin.getFocusedEl(), pwInput);
+
+  // 15 second client timeout shows timeout message and re-enables form (and late resolution does not log in)
+  nextLoginMode = "hold";
+  pwInput.value = "demo-pass";
+  loginForm.dispatchEvent({ type: "submit" });
+  await new Promise((r) => setTimeout(r, 10));
+  const loginTimeoutEntry = [...sbLogin.scheduledTimeouts].reverse().find((t) => t.ms === 15000);
+  assert.ok(loginTimeoutEntry, "Must schedule a 15000ms login timeout");
+  loginTimeoutEntry.fn();
+  await flush();
+  assert.equal(errEl.classList.contains("hidden"), false);
+  assert.equal(errEl.textContent, "Sign-in is taking longer than expected. Please try again.");
+  assert.equal(submitBtn.disabled, false);
+  assert.equal(idInput.readOnly, false);
+  assert.equal(pwInput.readOnly, false);
+  assert.equal(loginView.classList.contains("hidden"), false);
+  // Late hung response resolving after timeout must be ignored
+  resolveHeldLogin({ ok: true, status: 200, json: async () => ({ authenticated: true, token: "late.sig" }) });
+  await flush();
+  assert.equal(loginView.classList.contains("hidden"), false, "Late login resolution after timeout must not open chat");
+
+  // Successful login clears password, hides login view, enters chat, then Sign Out fully resets everything
+  nextLoginMode = "ok";
+  pwInput.value = "valid-pass";
+  // Keep password visible before submit to confirm sign-out resets type back to password
+  assert.equal(pwInput.type, "text");
+  loginForm.dispatchEvent({ type: "submit" });
+  await flush();
+  assert.equal(pwInput.value, "", "Password must be cleared on success");
+  assert.equal(loginView.classList.contains("hidden"), true);
+  assert.equal(wsMain.classList.contains("hidden"), false);
+  assert.equal(sbLogin.sessionMap.get("maris_session_token:v1"), "fresh.jwt.sig");
+
+  // Sign out
+  sbLogin.elementsById.get("popoverLogoutBtn").click();
+  await flush();
+  assert.equal(loginView.classList.contains("hidden"), false);
+  assert.equal(wsMain.classList.contains("hidden"), true);
+  assert.equal(idInput.value, "", "Customer ID must be cleared after sign-out");
+  assert.equal(pwInput.value, "", "Password must be cleared after sign-out");
+  assert.equal(pwInput.type, "password", "Password must be hidden again after sign-out");
+  assert.equal(toggleBtn.textContent, "Show");
+  assert.equal(toggleBtn.getAttribute("aria-pressed"), "false");
+  assert.equal(errEl.textContent, "", "Error message must be cleared after sign-out");
+  assert.equal(errEl.classList.contains("hidden"), true);
+  assert.equal(sbLogin.sessionMap.has("maris_session_token:v1"), false);
+  assert.equal([...sbLogin.storageMap.keys()].some((k) => k.includes("1000000092615")), false);
+  assert.equal([...sbLogin.sessionMap.keys()].some((k) => k.includes("1000000092615")), false);
+
+  // Simulated reload when unauthenticated starts with empty ID & password
+  const sbReload = buildSandbox({
+    mode: "informatica",
+    authenticated: false,
+    clipboardImpl: { writeText: async () => {} },
+  });
+  await flush();
+  assert.equal(sbReload.elementsById.get("loginCustomerId").value, "");
+  assert.equal(sbReload.elementsById.get("loginPassword").value, "");
+  assert.equal(sbReload.elementsById.get("loginPassword").type, "password");
+
+  // 6. Real-time "MARIS is thinking..." typing indicator & SSE streaming lifecycle
+  assert.match(sbLogin.html, /id="typingIndicator"[^>]*role="status"/);
+  assert.match(sbLogin.html, /<span id="typingIndicatorText">MARIS is thinking\.\.\.<\/span>/);
+
+  const sbStream = buildSandbox({
+    clipboardImpl: { writeText: async () => {} },
+  });
+  await flush();
+
+  const streamInput = sbStream.elementsById.get("messageInput");
+  const typingEl = sbStream.elementsById.get("typingIndicator");
+  const typingTextEl = sbStream.elementsById.get("typingIndicatorText");
+  const streamChat = sbStream.elementsById.get("chatMessages");
+
+  assert.equal(typingEl.classList.contains("is-idle"), true, "Typing indicator hidden initially");
+  assert.equal(typingEl.getAttribute("aria-hidden"), "true");
+  assert.equal(typingTextEl.textContent, "MARIS is thinking...");
+
+  // Send message and observe status:thinking before any text delta arrives
+  streamInput.value = "CONTROLLED_STREAM";
+  streamInput.dispatchEvent({ type: "keydown", key: "Enter", shiftKey: false, isComposing: false, keyCode: 13 });
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(typingEl.classList.contains("is-idle"), false, "MARIS is thinking... must show while processing");
+  assert.equal(typingEl.getAttribute("aria-hidden"), "false");
+  assert.equal(typingTextEl.textContent, "MARIS is thinking...");
+  assert.equal(streamChat.querySelectorAll(".assistant").length, 0, "No assistant bubble before first text delta");
+
+  // Push first delta -> typing indicator MUST disappear immediately and streaming bubble must appear
+  const ctrl = sbStream.getStreamController();
+  assert.ok(ctrl, "Controlled SSE stream controller should be ready");
+  ctrl.pushDelta("Evrima offers ");
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(typingEl.classList.contains("is-idle"), true, "Typing indicator must disappear immediately when text starts streaming");
+  assert.equal(typingEl.getAttribute("aria-hidden"), "true");
+  const streamingAsstRows = streamChat.querySelectorAll(".assistant");
+  assert.equal(streamingAsstRows.length, 1, "Streaming assistant bubble must render on first delta");
+  const replyTextNode = streamingAsstRows[0].querySelector(".assistant-reply-text");
+  assert.equal(replyTextNode.classList.contains("is-streaming"), true, "Streaming reply has .is-streaming caret state");
+  assert.equal(streamingAsstRows[0].querySelector(".assistant-footer"), null, "Footer must wait until stream completes");
+
+  // Push second delta -> text updates incrementally while still streaming
+  ctrl.pushDelta("**The Dining Room**.");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(replyTextNode.classList.contains("is-streaming"), true);
+  assert.ok(replyTextNode.querySelector("strong"), "Incremental markdown renders cleanly while streaming");
+
+  // Push done -> finalizes bubble, removes .is-streaming, appends voyage card & footer/copy
+  ctrl.pushDone({
+    referenced_voyages: [
+      {
+        voyage_id: "EVR-MED-07",
+        voyage_name: "Mediterranean Allure",
+        destination: "Mediterranean",
+        yacht_name: "Evrima",
+        duration: 7,
+        price: 8900,
+      },
+    ],
+    suggested_replies: ["Tell me about dining"],
+  });
+  await flush();
+  assert.equal(typingEl.classList.contains("is-idle"), true);
+  assert.equal(replyTextNode.classList.contains("is-streaming"), false, ".is-streaming must be removed on completion");
+  assert.ok(streamingAsstRows[0].querySelector(".voyage-mini-card"), "Voyage cards must render after done");
+  assert.ok(streamingAsstRows[0].querySelector(".copy-reply-btn"), "Copy button must render after done");
+
+  // Stream error event after thinking discards any incomplete row, hides indicator, shows apology
+  streamInput.value = "CONTROLLED_STREAM";
+  streamInput.dispatchEvent({ type: "keydown", key: "Enter", shiftKey: false, isComposing: false, keyCode: 13 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sbStream.elementsById.get("typingIndicator").classList.contains("is-idle"), false);
+  const ctrlErr = sbStream.getStreamController();
+  ctrlErr.pushDelta("Partial ");
+  await new Promise((r) => setTimeout(r, 20));
+  ctrlErr.pushError({ status_code: 500, detail: "Stream failed" });
+  await flush();
+  assert.equal(sbStream.elementsById.get("typingIndicator").classList.contains("is-idle"), true);
+  assert.equal(streamChat.querySelectorAll(".assistant").length, 2, "Only completed + error apology row should remain");
+  assert.equal(streamChat.querySelectorAll(".is-streaming").length, 0);
+
+  // Fallback to /api/chat when /api/chat/stream returns 404
+  const sbFallback = buildSandbox({
+    streamMode: "fallback_404",
+    clipboardImpl: { writeText: async () => {} },
+  });
+  await flush();
+  sbFallback.elementsById.get("messageInput").value = "Fallback question";
+  sbFallback.elementsById.get("messageInput").dispatchEvent({
+    type: "keydown",
+    key: "Enter",
+    shiftKey: false,
+    isComposing: false,
+    keyCode: 13,
+  });
+  await flush();
+  assert.equal(sbFallback.elementsById.get("typingIndicator").classList.contains("is-idle"), true);
+  assert.ok(sbFallback.fetchUrls.some((u) => u.url === "/api/chat"), "Must fall back to /api/chat if /api/chat/stream 404s");
+  assert.equal(sbFallback.elementsById.get("chatMessages").querySelectorAll(".assistant").length, 1);
+
+  // 7. Native SpeechRecognition microphone dictation button
+  assert.match(sbLogin.html, /id="voiceInputBtn"/);
+  assert.match(sbLogin.html, /id="voiceError"[^>]*role="alert"/);
+
+  // Unsupported browser shows polite inline notice without throwing
+  const sbNoVoice = buildSandbox({
+    speechRecognitionMode: "unsupported",
+    clipboardImpl: { writeText: async () => {} },
+  });
+  await flush();
+  const noVoiceBtn = sbNoVoice.elementsById.get("voiceInputBtn");
+  const noVoiceErr = sbNoVoice.elementsById.get("voiceError");
+  assert.equal(noVoiceBtn.getAttribute("aria-pressed"), "false");
+  noVoiceBtn.click();
+  assert.equal(noVoiceErr.classList.contains("hidden"), false);
+  assert.ok(noVoiceErr.textContent.toLowerCase().includes("not supported"));
+  assert.equal(noVoiceBtn.getAttribute("aria-pressed"), "false");
+
+  // Webkit SpeechRecognition: starts listening, renders interim + final text preserving existing prefix, toggles stop, and stops cleanly on send
+  const sbVoice = buildSandbox({
+    speechRecognitionMode: "webkit",
+    clipboardImpl: { writeText: async () => {} },
+  });
+  await flush();
+  const voiceBtn = sbVoice.elementsById.get("voiceInputBtn");
+  const voiceErr = sbVoice.elementsById.get("voiceError");
+  const voiceInput = sbVoice.elementsById.get("messageInput");
+  const voiceChatForm = sbVoice.elementsById.get("chatForm");
+
+  voiceInput.value = "Show me";
+  voiceBtn.click();
+  const rec1 = sbVoice.getLastRecognition();
+  assert.ok(rec1 && rec1.started, "webkitSpeechRecognition must start on click");
+  assert.equal(rec1.continuous, true);
+  assert.equal(rec1.interimResults, true);
+  assert.equal(voiceBtn.classList.contains("is-listening"), true);
+  assert.equal(voiceBtn.getAttribute("aria-pressed"), "true");
+  assert.equal(voiceBtn.getAttribute("aria-label"), "Stop dictation");
+  assert.equal(voiceChatForm.classList.contains("is-listening"), true);
+
+  // Interim speech result streams live into textarea after existing text
+  rec1.emitResults([
+    Object.assign([{ transcript: "Mediterranean" }], { isFinal: false }),
+  ]);
+  assert.equal(voiceInput.value, "Show me Mediterranean");
+
+  // Final + next interim result replaces cleanly without duplicating
+  rec1.emitResults([
+    Object.assign([{ transcript: "Mediterranean " }], { isFinal: true }),
+    Object.assign([{ transcript: "voyages" }], { isFinal: false }),
+  ]);
+  assert.equal(voiceInput.value, "Show me Mediterranean voyages");
+
+  // Clicking mic button again stops dictation and preserves transcribed text
+  voiceBtn.click();
+  assert.equal(rec1.stopped, true);
+  assert.equal(voiceBtn.classList.contains("is-listening"), false);
+  assert.equal(voiceBtn.getAttribute("aria-pressed"), "false");
+  assert.equal(voiceInput.value, "Show me Mediterranean voyages");
+
+  // Starting dictation again and submitting stops recognition cleanly before clearing input
+  voiceBtn.click();
+  const rec2 = sbVoice.getLastRecognition();
+  assert.ok(rec2 && rec2 !== rec1 && rec2.started);
+  rec2.emitResults([
+    Object.assign([{ transcript: "on Evrima" }], { isFinal: true }),
+  ]);
+  voiceChatForm.dispatchEvent({ type: "submit" });
+  await flush();
+  assert.equal(rec2.aborted, true, "Submitting must abort/stop active dictation cleanly");
+  assert.equal(voiceBtn.classList.contains("is-listening"), false);
+  assert.equal(sbVoice.chatCalls[0].message, "Show me Mediterranean voyages on Evrima");
+  assert.equal(voiceInput.value, "");
+
+  // Permission denied error surfaces accessible alert and clears listening state
+  voiceBtn.click();
+  const rec3 = sbVoice.getLastRecognition();
+  rec3.emitError("not-allowed");
+  assert.equal(voiceBtn.classList.contains("is-listening"), false);
+  assert.equal(voiceErr.classList.contains("hidden"), false);
+  assert.ok(voiceErr.textContent.toLowerCase().includes("microphone"));
+
+  console.log("PASS: Frontend welcome cards, timestamps, smart scroll, profile popover, grouped history, rename/delete/search, feedback, login/sign-out reset, SSE streaming typing indicator, SpeechRecognition dictation & copy fallback tests");
 }
 
 run().catch((err) => {

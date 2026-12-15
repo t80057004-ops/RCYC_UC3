@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import difflib
 import re
+from dataclasses import dataclass
+from typing import Any, Iterator
 
 from backend.app.config import logger
 from backend.app.data_provider import GuestDataProvider, InformaticaProvider, build_anonymous_profile
@@ -16,6 +18,7 @@ from backend.app.models import (
     ChatTurn,
     EscalationInfo,
     GuestProfile,
+    PublicGuestProfile,
     Voyage,
     VoyageRecommendation,
     to_public_profile,
@@ -726,6 +729,56 @@ class ConciergeAgent:
         conversation_history: list[ChatTurn] | None = None,
         last_voyages: list[str] | None = None,
     ) -> ChatResponse:
+        plan = self._prepare_chat_turn(
+            request=request,
+            session_customer_id=session_customer_id,
+            visitor_mode=visitor_mode,
+            conversation_history=conversation_history,
+            last_voyages=last_voyages,
+        )
+        reply, provider_used, fallback = self.llm_engine.generate_reply(**plan.llm_kwargs)
+        if plan.log_msg:
+            logger.info(*plan.log_msg)
+        return plan.build_response(reply=reply, provider_used=provider_used, fallback=fallback)
+
+    def handle_chat_stream(
+        self,
+        request: ChatRequest,
+        session_customer_id: str | None = None,
+        visitor_mode: bool = False,
+        conversation_history: list[ChatTurn] | None = None,
+        last_voyages: list[str] | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        plan = self._prepare_chat_turn(
+            request=request,
+            session_customer_id=session_customer_id,
+            visitor_mode=visitor_mode,
+            conversation_history=conversation_history,
+            last_voyages=last_voyages,
+        )
+        for ev in self.llm_engine.stream_reply(**plan.llm_kwargs):
+            if ev["type"] == "complete":
+                if plan.log_msg:
+                    logger.info(*plan.log_msg)
+                yield {
+                    "type": "complete",
+                    "response": plan.build_response(
+                        reply=ev["reply"],
+                        provider_used=ev["provider_used"],
+                        fallback=ev["fallback"],
+                    ),
+                }
+            else:
+                yield ev
+
+    def _prepare_chat_turn(
+        self,
+        request: ChatRequest,
+        session_customer_id: str | None = None,
+        visitor_mode: bool = False,
+        conversation_history: list[ChatTurn] | None = None,
+        last_voyages: list[str] | None = None,
+    ) -> "_PreparedChatTurn":
         effective_history = list(
             (conversation_history if conversation_history is not None else request.history)[-8:]
         )
@@ -767,30 +820,23 @@ class ConciergeAgent:
 
         # 1. Cross-guest privacy refusal (strictly before anything else)
         if self._is_other_guest_request(request.message, profile, visitor_mode=visitor_mode):
-            reply, provider_used, fallback = self.llm_engine.generate_reply(
-                profile=profile,
-                bookings=[],
-                intent="refuse_other_guest",
-                consent_applied=consent_applied,
-                recommendations=[],
-                referenced_voyages=[],
-                escalation=EscalationInfo(escalated=False),
-                user_message=request.message,
-                visitor_mode=visitor_mode,
-            )
-            return ChatResponse(
-                reply=reply,
+            return _PreparedChatTurn(
+                llm_kwargs={
+                    "profile": profile,
+                    "bookings": [],
+                    "intent": "refuse_other_guest",
+                    "consent_applied": consent_applied,
+                    "recommendations": [],
+                    "referenced_voyages": [],
+                    "escalation": EscalationInfo(escalated=False),
+                    "user_message": request.message,
+                    "visitor_mode": visitor_mode,
+                },
                 guest_profile=to_public_profile(profile),
                 bookings=bookings if consent_applied else [],
                 guest_recognized=guest_recognized,
                 guest_status=profile.guest_status,
                 consent_applied=consent_applied,
-                used_profile_fields=[],
-                recommendations=[],
-                referenced_voyages=[],
-                escalation=EscalationInfo(escalated=False),
-                llm_provider_used=provider_used,
-                llm_fallback_triggered=fallback,
             )
 
         # 2. Greetings & Thanks — warm short reply, ZERO voyage recommendations
@@ -798,32 +844,26 @@ class ConciergeAgent:
             intent = "greeting" if GREETING_PATTERNS.match(request.message) else "thanks"
             if consent_applied:
                 used_fields.append("first_name")
-            reply, provider_used, fallback = self.llm_engine.generate_reply(
-                profile=profile,
-                bookings=[],
-                intent=intent,
-                consent_applied=consent_applied,
-                recommendations=[],
-                referenced_voyages=[],
-                escalation=EscalationInfo(escalated=False),
-                user_message=request.message,
-                visitor_mode=visitor_mode,
-            )
             sugs = _build_suggested_replies(intent, [], [], EscalationInfo(escalated=False), request.message, visitor_mode=visitor_mode)
-            return ChatResponse(
-                reply=reply,
+            return _PreparedChatTurn(
+                llm_kwargs={
+                    "profile": profile,
+                    "bookings": [],
+                    "intent": intent,
+                    "consent_applied": consent_applied,
+                    "recommendations": [],
+                    "referenced_voyages": [],
+                    "escalation": EscalationInfo(escalated=False),
+                    "user_message": request.message,
+                    "visitor_mode": visitor_mode,
+                },
                 guest_profile=to_public_profile(profile),
                 bookings=bookings if consent_applied else [],
                 guest_recognized=guest_recognized,
                 guest_status=profile.guest_status,
                 consent_applied=consent_applied,
                 used_profile_fields=used_fields,
-                recommendations=[],
-                referenced_voyages=[],
                 suggested_replies=sugs,
-                escalation=EscalationInfo(escalated=False),
-                llm_provider_used=provider_used,
-                llm_fallback_triggered=fallback,
             )
 
         # 3. Experience Ambassador Escalation Check (complaint, refund, medical, allergy, wheelchair, human)
@@ -833,30 +873,25 @@ class ConciergeAgent:
                 used_fields.extend(["rcyc_id", "loyalty_tier"])
                 if profile.open_complaint_status:
                     used_fields.append("open_complaint_status")
-            reply, provider_used, fallback = self.llm_engine.generate_reply(
-                profile=profile,
-                bookings=bookings if consent_applied else [],
-                intent="escalation",
-                consent_applied=consent_applied,
-                recommendations=[],
-                referenced_voyages=[],
-                escalation=escalation,
-                user_message=request.message,
-                visitor_mode=visitor_mode,
-            )
-            return ChatResponse(
-                reply=reply,
+            return _PreparedChatTurn(
+                llm_kwargs={
+                    "profile": profile,
+                    "bookings": bookings if consent_applied else [],
+                    "intent": "escalation",
+                    "consent_applied": consent_applied,
+                    "recommendations": [],
+                    "referenced_voyages": [],
+                    "escalation": escalation,
+                    "user_message": request.message,
+                    "visitor_mode": visitor_mode,
+                },
                 guest_profile=to_public_profile(profile),
                 bookings=bookings if consent_applied else [],
                 guest_recognized=guest_recognized,
                 guest_status=profile.guest_status,
                 consent_applied=consent_applied,
                 used_profile_fields=list(dict.fromkeys(used_fields)),
-                recommendations=[],
-                referenced_voyages=[],
                 escalation=escalation,
-                llm_provider_used=provider_used,
-                llm_fallback_triggered=fallback,
             )
 
         # 3a. Structured Welcome Card Focus Selection (no LLM needed)
@@ -903,20 +938,6 @@ class ConciergeAgent:
                 else:
                     focus_refs = self._select_diverse_voyages(filtered_voyages, limit=3)
 
-            reply, provider_used, fallback = self.llm_engine.generate_reply(
-                profile=profile,
-                bookings=bookings if consent_applied else [],
-                intent="card_focus",
-                consent_applied=consent_applied,
-                recommendations=focus_recs,
-                referenced_voyages=focus_refs,
-                escalation=EscalationInfo(escalated=False),
-                user_message=request.message,
-                used_profile_fields=list(dict.fromkeys(used_fields)),
-                visitor_mode=visitor_mode,
-                card_focus=focus_val,
-                all_destinations=all_destinations,
-            )
             sugs = _build_suggested_replies(
                 "card_focus",
                 focus_recs,
@@ -926,52 +947,57 @@ class ConciergeAgent:
                 visitor_mode=visitor_mode,
             )
             focus_context_ids = [r.voyage.voyage_id for r in focus_recs] + [v.voyage_id for v in focus_refs]
-            return ChatResponse(
-                reply=reply,
+            dedup_fields = list(dict.fromkeys(used_fields))
+            return _PreparedChatTurn(
+                llm_kwargs={
+                    "profile": profile,
+                    "bookings": bookings if consent_applied else [],
+                    "intent": "card_focus",
+                    "consent_applied": consent_applied,
+                    "recommendations": focus_recs,
+                    "referenced_voyages": focus_refs,
+                    "escalation": EscalationInfo(escalated=False),
+                    "user_message": request.message,
+                    "used_profile_fields": dedup_fields,
+                    "visitor_mode": visitor_mode,
+                    "card_focus": focus_val,
+                    "all_destinations": all_destinations,
+                },
                 guest_profile=to_public_profile(profile),
                 bookings=bookings if consent_applied else [],
                 guest_recognized=guest_recognized,
                 guest_status=profile.guest_status,
                 consent_applied=consent_applied,
-                used_profile_fields=list(dict.fromkeys(used_fields)),
+                used_profile_fields=dedup_fields,
                 recommendations=focus_recs,
                 referenced_voyages=focus_refs,
                 suggested_replies=sugs,
-                escalation=EscalationInfo(escalated=False),
-                llm_provider_used=provider_used,
-                llm_fallback_triggered=fallback,
                 context_voyage_ids=focus_context_ids,
             )
 
         # 3b. Local-only Dietary & Accessibility inquiries (never sent to Gemini)
         if any(kw in lowered for kw in DIETARY_KEYWORDS) or any(kw in lowered for kw in ACCESSIBILITY_LOCAL_KEYWORDS):
             local_intent = "accessibility" if any(kw in lowered for kw in ACCESSIBILITY_LOCAL_KEYWORDS) else "dietary"
-            reply, provider_used, fallback = self.llm_engine.generate_reply(
-                profile=profile,
-                bookings=[],
-                intent=local_intent,
-                consent_applied=consent_applied,
-                recommendations=[],
-                referenced_voyages=[],
-                escalation=EscalationInfo(escalated=False),
-                user_message=request.message,
-                visitor_mode=visitor_mode,
-            )
             sugs = _build_suggested_replies(local_intent, [], [], EscalationInfo(escalated=False), request.message, visitor_mode=visitor_mode)
-            return ChatResponse(
-                reply=reply,
+            return _PreparedChatTurn(
+                llm_kwargs={
+                    "profile": profile,
+                    "bookings": [],
+                    "intent": local_intent,
+                    "consent_applied": consent_applied,
+                    "recommendations": [],
+                    "referenced_voyages": [],
+                    "escalation": EscalationInfo(escalated=False),
+                    "user_message": request.message,
+                    "visitor_mode": visitor_mode,
+                },
                 guest_profile=to_public_profile(profile),
                 bookings=bookings if consent_applied else [],
                 guest_recognized=guest_recognized,
                 guest_status=profile.guest_status,
                 consent_applied=consent_applied,
                 used_profile_fields=list(dict.fromkeys(used_fields)),
-                recommendations=[],
-                referenced_voyages=[],
                 suggested_replies=sugs,
-                escalation=EscalationInfo(escalated=False),
-                llm_provider_used=provider_used,
-                llm_fallback_triggered=fallback,
             )
 
         # 3c. Masked contact details inquiry (email / phone) — rule-only, never sends contact info to Gemini
@@ -989,32 +1015,26 @@ class ConciergeAgent:
         )
         if asks_contact and not visitor_mode:
             masked_contact = self.data_provider.getMaskedContactInfo(profile.rcyc_id) if guest_recognized else {"email": None, "phone": None}
-            reply, provider_used, fallback = self.llm_engine.generate_reply(
-                profile=profile,
-                bookings=[],
-                intent="contact_inquiry",
-                consent_applied=consent_applied,
-                recommendations=[],
-                referenced_voyages=[],
-                escalation=EscalationInfo(escalated=False),
-                user_message=request.message,
-                masked_contact=masked_contact,
-            )
             sugs = _build_suggested_replies("contact_inquiry", [], [], EscalationInfo(escalated=False), request.message)
-            return ChatResponse(
-                reply=reply,
+            return _PreparedChatTurn(
+                llm_kwargs={
+                    "profile": profile,
+                    "bookings": [],
+                    "intent": "contact_inquiry",
+                    "consent_applied": consent_applied,
+                    "recommendations": [],
+                    "referenced_voyages": [],
+                    "escalation": EscalationInfo(escalated=False),
+                    "user_message": request.message,
+                    "masked_contact": masked_contact,
+                },
                 guest_profile=to_public_profile(profile),
                 bookings=bookings if allow_booking_records else [],
                 guest_recognized=guest_recognized,
                 guest_status=profile.guest_status,
                 consent_applied=consent_applied,
                 used_profile_fields=list(dict.fromkeys(used_fields)),
-                recommendations=[],
-                referenced_voyages=[],
                 suggested_replies=sugs,
-                escalation=EscalationInfo(escalated=False),
-                llm_provider_used=provider_used,
-                llm_fallback_triggered=fallback,
             )
 
         # 4. Yacht Catalog, Follow-up Context Resolution & Booking Questions
@@ -1150,20 +1170,6 @@ class ConciergeAgent:
                 "no_region_match": no_region_match,
                 "asks_next_voyage": asks_next_voyage,
             }
-            reply, provider_used, fallback = self.llm_engine.generate_reply(
-                profile=profile,
-                bookings=[],
-                intent="yacht_catalog",
-                consent_applied=consent_applied,
-                recommendations=[],
-                referenced_voyages=yacht_referenced,
-                escalation=EscalationInfo(escalated=False),
-                user_message=request.message,
-                used_profile_fields=[],
-                visitor_mode=visitor_mode,
-                attachment=request.attachment,
-                yacht_context=yacht_context,
-            )
             sugs = _build_suggested_replies(
                 "yacht_catalog",
                 [],
@@ -1174,28 +1180,36 @@ class ConciergeAgent:
                 detected_yachts=active_yachts,
                 catalog_yachts=catalog_yachts,
             )
-            logger.info(
-                "Chat handled | id=%s status=%s consent=%s intent=yacht_catalog recs=0 refs=%d escalated=False",
-                profile.rcyc_id,
-                profile.guest_status,
-                consent_applied,
-                len(yacht_referenced),
-            )
-            return ChatResponse(
-                reply=reply,
+            return _PreparedChatTurn(
+                llm_kwargs={
+                    "profile": profile,
+                    "bookings": [],
+                    "intent": "yacht_catalog",
+                    "consent_applied": consent_applied,
+                    "recommendations": [],
+                    "referenced_voyages": yacht_referenced,
+                    "escalation": EscalationInfo(escalated=False),
+                    "user_message": request.message,
+                    "used_profile_fields": [],
+                    "visitor_mode": visitor_mode,
+                    "attachment": request.attachment,
+                    "yacht_context": yacht_context,
+                },
                 guest_profile=to_public_profile(profile),
                 bookings=bookings if consent_applied else [],
                 guest_recognized=guest_recognized,
                 guest_status=profile.guest_status,
                 consent_applied=consent_applied,
-                used_profile_fields=[],
-                recommendations=[],
                 referenced_voyages=yacht_referenced,
                 suggested_replies=sugs,
-                escalation=EscalationInfo(escalated=False),
-                llm_provider_used=provider_used,
-                llm_fallback_triggered=fallback,
                 context_voyage_ids=[v.voyage_id for v in yacht_referenced],
+                log_msg=(
+                    "Chat handled | id=%s status=%s consent=%s intent=yacht_catalog recs=0 refs=%d escalated=False",
+                    profile.rcyc_id,
+                    profile.guest_status,
+                    consent_applied,
+                    len(yacht_referenced),
+                ),
             )
 
         has_catalog_framing = explicit_voyage is not None or any(
@@ -1246,35 +1260,27 @@ class ConciergeAgent:
                 ]
             )
         ):
-            reply, provider_used, fallback = self.llm_engine.generate_reply(
-                profile=profile,
-                bookings=[],
-                intent="visitor_signin_required",
-                consent_applied=False,
-                recommendations=[],
-                referenced_voyages=[],
-                escalation=EscalationInfo(escalated=False),
-                user_message=request.message,
-                visitor_mode=True,
-            )
             sugs = _build_suggested_replies(
                 "visitor_signin_required", [], [], EscalationInfo(escalated=False), request.message, visitor_mode=True
             )
-            return ChatResponse(
-                reply=reply,
+            return _PreparedChatTurn(
+                llm_kwargs={
+                    "profile": profile,
+                    "bookings": [],
+                    "intent": "visitor_signin_required",
+                    "consent_applied": False,
+                    "recommendations": [],
+                    "referenced_voyages": [],
+                    "escalation": EscalationInfo(escalated=False),
+                    "user_message": request.message,
+                    "visitor_mode": True,
+                },
                 guest_profile=to_public_profile(profile),
                 bookings=[],
                 guest_recognized=False,
                 guest_status=profile.guest_status,
                 consent_applied=False,
-                used_profile_fields=[],
-                recommendations=[],
-                referenced_voyages=[],
                 suggested_replies=sugs,
-                escalation=EscalationInfo(escalated=False),
-                llm_provider_used=provider_used,
-                llm_fallback_triggered=fallback,
-                context_voyage_ids=[],
             )
 
         if asks_booking:
@@ -1295,33 +1301,26 @@ class ConciergeAgent:
                     missing_fact = ",".join(requested_details)
 
             visible_bookings = bookings if allow_booking_records else []
-            reply, provider_used, fallback = self.llm_engine.generate_reply(
-                profile=profile,
-                bookings=visible_bookings,
-                intent="booking_inquiry",
-                consent_applied=consent_applied,
-                recommendations=[],
-                referenced_voyages=[],
-                escalation=EscalationInfo(escalated=False),
-                user_message=request.message,
-                missing_booking_fact=missing_fact,
-            )
             sugs = _build_suggested_replies("booking_inquiry", [], [], EscalationInfo(escalated=False), request.message)
-            return ChatResponse(
-                reply=reply,
+            return _PreparedChatTurn(
+                llm_kwargs={
+                    "profile": profile,
+                    "bookings": visible_bookings,
+                    "intent": "booking_inquiry",
+                    "consent_applied": consent_applied,
+                    "recommendations": [],
+                    "referenced_voyages": [],
+                    "escalation": EscalationInfo(escalated=False),
+                    "user_message": request.message,
+                    "missing_booking_fact": missing_fact,
+                },
                 guest_profile=to_public_profile(profile),
                 bookings=visible_bookings,
                 guest_recognized=guest_recognized,
                 guest_status=profile.guest_status,
                 consent_applied=consent_applied,
                 used_profile_fields=list(dict.fromkeys(used_fields)),
-                recommendations=[],
-                referenced_voyages=[],
                 suggested_replies=sugs,
-                escalation=EscalationInfo(escalated=False),
-                llm_provider_used=provider_used,
-                llm_fallback_triggered=fallback,
-                context_voyage_ids=[],
             )
 
         # 5. Catalog, Context Follow-ups, Detail, and Recommendation Handling
@@ -1617,34 +1616,6 @@ class ConciergeAgent:
             else None
         )
 
-        reply, provider_used, fallback = self.llm_engine.generate_reply(
-            profile=profile,
-            bookings=bookings if consent_applied else [],
-            intent=intent,
-            consent_applied=consent_applied,
-            recommendations=recommendations,
-            referenced_voyages=llm_referenced_voyages,
-            escalation=EscalationInfo(escalated=False),
-            user_message=request.message,
-            used_profile_fields=used_fields,
-            visitor_mode=visitor_mode,
-            attachment=request.attachment,
-            followup_context=followup_context,
-            previous_assistant_text=previous_assistant_text,
-            recent_messages=recent_messages_payload,
-            is_fallback=is_ununderstood_fallback,
-        )
-
-        logger.info(
-            "Chat handled | id=%s status=%s consent=%s intent=%s recs=%d refs=%d escalated=False",
-            profile.rcyc_id,
-            profile.guest_status,
-            consent_applied,
-            intent,
-            len(recommendations),
-            len(referenced_voyages),
-        )
-
         sugs = _build_suggested_replies(
             intent,
             recommendations,
@@ -1663,8 +1634,24 @@ class ConciergeAgent:
                 v.voyage_id for v in referenced_voyages
             ]
 
-        return ChatResponse(
-            reply=reply,
+        return _PreparedChatTurn(
+            llm_kwargs={
+                "profile": profile,
+                "bookings": bookings if consent_applied else [],
+                "intent": intent,
+                "consent_applied": consent_applied,
+                "recommendations": recommendations,
+                "referenced_voyages": llm_referenced_voyages,
+                "escalation": EscalationInfo(escalated=False),
+                "user_message": request.message,
+                "used_profile_fields": used_fields,
+                "visitor_mode": visitor_mode,
+                "attachment": request.attachment,
+                "followup_context": followup_context,
+                "previous_assistant_text": previous_assistant_text,
+                "recent_messages": recent_messages_payload,
+                "is_fallback": is_ununderstood_fallback,
+            },
             guest_profile=to_public_profile(profile),
             bookings=bookings if consent_applied else [],
             guest_recognized=guest_recognized,
@@ -1674,8 +1661,51 @@ class ConciergeAgent:
             recommendations=recommendations,
             referenced_voyages=referenced_voyages,
             suggested_replies=sugs,
-            escalation=EscalationInfo(escalated=False),
+            context_voyage_ids=list(dict.fromkeys(context_voyage_ids)),
+            log_msg=(
+                "Chat handled | id=%s status=%s consent=%s intent=%s recs=%d refs=%d escalated=False",
+                profile.rcyc_id,
+                profile.guest_status,
+                consent_applied,
+                intent,
+                len(recommendations),
+                len(referenced_voyages),
+            ),
+        )
+
+
+@dataclass
+class _PreparedChatTurn:
+    """Intermediate concierge turn plan shared by synchronous and streaming chat handlers."""
+
+    llm_kwargs: dict[str, Any]
+    guest_profile: PublicGuestProfile
+    bookings: list[Booking]
+    guest_recognized: bool
+    guest_status: str
+    consent_applied: bool
+    used_profile_fields: list[str] | None = None
+    recommendations: list[VoyageRecommendation] | None = None
+    referenced_voyages: list[Voyage] | None = None
+    suggested_replies: list[str] | None = None
+    escalation: EscalationInfo | None = None
+    context_voyage_ids: list[str] | None = None
+    log_msg: tuple[Any, ...] | None = None
+
+    def build_response(self, *, reply: str, provider_used: str, fallback: bool) -> ChatResponse:
+        return ChatResponse(
+            reply=reply,
+            guest_profile=self.guest_profile,
+            bookings=self.bookings,
+            guest_recognized=self.guest_recognized,
+            guest_status=self.guest_status,
+            consent_applied=self.consent_applied,
+            used_profile_fields=list(self.used_profile_fields or []),
+            recommendations=list(self.recommendations or []),
+            referenced_voyages=list(self.referenced_voyages or []),
+            suggested_replies=list(self.suggested_replies or []),
+            escalation=self.escalation or EscalationInfo(escalated=False),
             llm_provider_used=provider_used,
             llm_fallback_triggered=fallback,
-            context_voyage_ids=list(dict.fromkeys(context_voyage_ids)),
+            context_voyage_ids=list(self.context_voyage_ids or []),
         )

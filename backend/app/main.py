@@ -15,7 +15,7 @@ from typing import Any
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
 
@@ -911,6 +911,122 @@ def chat_endpoint(request: Request, payload: ChatRequest):
         return response
 
     return agent.handle_chat(payload)
+
+
+def _sse_event(event_name: str, data: Any) -> str:
+    payload_str = data if isinstance(data, str) else json.dumps(data)
+    return f"event: {event_name}\ndata: {payload_str}\n\n"
+
+
+@app.post("/api/chat/stream")
+def chat_stream_endpoint(request: Request, payload: ChatRequest):
+    """Stream concierge processing status, LLM text deltas, and final ChatResponse over SSE."""
+    active_cfg = _active_settings()
+    agent = _active_agent()
+
+    visitor_mode = False
+    session_customer_id: str | None = None
+    target_conv_id: str | None = None
+    server_history: list[ChatTurn] | None = None
+    server_last_voyages: list[str] | None = None
+    store: ChatStore | None = None
+
+    if active_cfg.data_provider_mode == "informatica":
+        role, customer_id = _session_info(request, active_cfg)
+        if role == "visitor":
+            client_ip = _client_ip(request)
+            if not _check_and_record_visitor_chat(client_ip, time.monotonic()):
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "detail": (
+                            "You have reached the visitor chat limit of 20 messages per 10 minutes. "
+                            "Please wait a few minutes, or sign in for continued assistance from MARIS."
+                        )
+                    },
+                )
+            visitor_mode = True
+        else:
+            if role != "guest" or not customer_id:
+                raise HTTPException(status_code=401, detail="Not authenticated")
+            session_customer_id = customer_id
+            store = _active_chat_store()
+            server_history = []
+            server_last_voyages = []
+            if payload.conversation_id is not None:
+                conv_id_clean = payload.conversation_id.strip()
+                recent_ctx = store.get_recent_context(customer_id, conv_id_clean, limit=8) if conv_id_clean else None
+                if recent_ctx is None:
+                    raise HTTPException(status_code=404, detail="Conversation not found")
+                target_conv_id = conv_id_clean
+                recent_rows, server_last_voyages = recent_ctx
+                server_history = [
+                    ChatTurn(
+                        role=r["role"],
+                        content=r["text"],
+                        voyage_ids=list(r.get("last_voyages") or []),
+                    )
+                    for r in recent_rows
+                    if r.get("role") in {"user", "assistant"}
+                ]
+
+    def event_stream():
+        yield _sse_event("status", {"status": "thinking"})
+        try:
+            for ev in agent.handle_chat_stream(
+                payload,
+                session_customer_id=session_customer_id,
+                visitor_mode=visitor_mode,
+                conversation_history=server_history,
+                last_voyages=server_last_voyages,
+            ):
+                if ev["type"] == "delta":
+                    yield _sse_event("delta", {"text": ev["text"]})
+                elif ev["type"] == "complete":
+                    response: ChatResponse = ev["response"]
+                    if session_customer_id is not None and not response.guest_recognized:
+                        yield _sse_event("error", {"status_code": 401, "detail": "Not authenticated"})
+                        return
+                    if session_customer_id is not None and store is not None:
+                        saved = store.append_exchange(
+                            session_customer_id,
+                            target_conv_id,
+                            payload.message,
+                            response.reply,
+                            assistant_voyage_ids=response.context_voyage_ids,
+                        )
+                        if saved is None:
+                            yield _sse_event("error", {"status_code": 404, "detail": "Conversation not found"})
+                            return
+                        response.conversation_id = saved["conversation_id"]
+                        response.conversation_title = saved["conversation_title"]
+                        response.user_message_id = saved["user_message_id"]
+                        response.assistant_message_id = saved["assistant_message_id"]
+                        response.user_created_at = saved["user_created_at"]
+                        response.assistant_created_at = saved["assistant_created_at"]
+                    yield _sse_event("done", response.model_dump_json())
+        except ProfileSourceUnavailable:
+            logger.warning("Profile source temporarily unavailable for /api/chat/stream")
+            yield _sse_event(
+                "error",
+                {"status_code": 503, "detail": "Guest profile service temporarily unavailable"},
+            )
+        except Exception as exc:
+            logger.warning("Streaming chat error (%s)", exc)
+            yield _sse_event(
+                "error",
+                {"status_code": 500, "detail": "Concierge stream encountered a temporary error."},
+            )
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.get("/api/conversations", response_model=ConversationListResponse)

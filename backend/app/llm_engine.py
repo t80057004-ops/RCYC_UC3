@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, Iterator
 
 import httpx
 
@@ -944,30 +944,20 @@ class PluggableLLMEngine:
                     else self._call_gemini(facts)
                 )
                 if text:
-                    text = _clean_catalog_reply(text)
-                    if is_fallback and previous_assistant_text and (
-                        re.sub(r"\s+", " ", text.strip().lower())
-                        == re.sub(r"\s+", " ", previous_assistant_text.strip().lower())
-                    ):
-                        return rule_reply, "rule_based", False
-                    if (
-                        (not visitor_mode)
-                        and profile.guest_status in {"returning", "new"}
-                        and not consent_applied
-                        and not (is_fallback and "don't have that detail" in text.lower())
-                    ):
-                        if "personalization is currently off" not in text.lower():
-                            text = (
-                                "Personalization is currently off on your profile, so I am sharing general voyage options from our catalog without using your personal history:\n\n"
-                                + text
-                            )
-                    elif (not visitor_mode) and consent_applied and recommendations:
-                        labels = [_USED_FIELD_LABELS[f] for f in (used_profile_fields or []) if f in _USED_FIELD_LABELS]
-                        if labels:
-                            text += f"\n\nPersonalized using your {', '.join(labels)}."
-                        else:
-                            text += "\n\nNo saved region, suite, or voyage history fields were on file; recommendations come from the public catalog."
-                    return text, f"gemini:{self.selected_gemini_model}", False
+                    final_text, used_fallback_rule = self._postprocess_gemini_text(
+                        raw_text=text,
+                        rule_reply=rule_reply,
+                        profile=profile,
+                        consent_applied=consent_applied,
+                        recommendations=recommendations,
+                        used_profile_fields=used_profile_fields,
+                        visitor_mode=visitor_mode,
+                        previous_assistant_text=previous_assistant_text,
+                        is_fallback=is_fallback,
+                    )
+                    if used_fallback_rule:
+                        return final_text, "rule_based", False
+                    return final_text, f"gemini:{self.selected_gemini_model}", False
             except Exception as exc:
                 logger.warning("Gemini phrasing unavailable (%s); falling back silently to rule_based.", exc)
                 return rule_reply, "rule_based", True
@@ -991,6 +981,227 @@ class PluggableLLMEngine:
                 return rule_reply, "rule_based", True
 
         return rule_reply, "rule_based", False
+
+    def _postprocess_gemini_text(
+        self,
+        *,
+        raw_text: str,
+        rule_reply: str,
+        profile: GuestProfile,
+        consent_applied: bool,
+        recommendations: list[VoyageRecommendation],
+        used_profile_fields: list[str] | None,
+        visitor_mode: bool,
+        previous_assistant_text: str,
+        is_fallback: bool,
+    ) -> tuple[str, bool]:
+        text = _clean_catalog_reply(raw_text)
+        if not text:
+            return rule_reply, True
+        if is_fallback and previous_assistant_text and (
+            re.sub(r"\s+", " ", text.strip().lower())
+            == re.sub(r"\s+", " ", previous_assistant_text.strip().lower())
+        ):
+            return rule_reply, True
+        if (
+            (not visitor_mode)
+            and profile.guest_status in {"returning", "new"}
+            and not consent_applied
+            and not (is_fallback and "don't have that detail" in text.lower())
+        ):
+            if "personalization is currently off" not in text.lower():
+                text = (
+                    "Personalization is currently off on your profile, so I am sharing general voyage options from our catalog without using your personal history:\n\n"
+                    + text
+                )
+        elif (not visitor_mode) and consent_applied and recommendations:
+            labels = [_USED_FIELD_LABELS[f] for f in (used_profile_fields or []) if f in _USED_FIELD_LABELS]
+            if labels:
+                text += f"\n\nPersonalized using your {', '.join(labels)}."
+            else:
+                text += "\n\nNo saved region, suite, or voyage history fields were on file; recommendations come from the public catalog."
+        return text, False
+
+    def stream_reply(
+        self,
+        *,
+        profile: GuestProfile,
+        bookings: list[Booking],
+        intent: str,
+        consent_applied: bool,
+        recommendations: list[VoyageRecommendation],
+        referenced_voyages: list[Voyage],
+        escalation: EscalationInfo,
+        user_message: str,
+        missing_booking_fact: str = "",
+        used_profile_fields: list[str] | None = None,
+        masked_contact: dict[str, str | None] | None = None,
+        visitor_mode: bool = False,
+        card_focus: str = "",
+        all_destinations: list[str] | None = None,
+        attachment: ChatAttachment | None = None,
+        yacht_context: dict[str, Any] | None = None,
+        followup_context: dict[str, Any] | None = None,
+        previous_assistant_text: str = "",
+        recent_messages: list[dict[str, str]] | None = None,
+        is_fallback: bool = False,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream response deltas as they arrive from the active LLM, with silent rule_based fallback."""
+        rule_reply = build_rule_based_reply(
+            profile=profile,
+            bookings=bookings,
+            intent=intent,
+            consent_applied=consent_applied,
+            recommendations=recommendations,
+            referenced_voyages=referenced_voyages,
+            escalation=escalation,
+            user_message=user_message,
+            missing_booking_fact=missing_booking_fact,
+            used_profile_fields=used_profile_fields,
+            masked_contact=masked_contact,
+            visitor_mode=visitor_mode,
+            card_focus=card_focus,
+            all_destinations=all_destinations,
+            attachment=attachment,
+            yacht_context=yacht_context,
+            followup_context=followup_context,
+            previous_assistant_text=previous_assistant_text,
+            is_fallback=is_fallback,
+        )
+
+        if escalation.escalated or intent in RULE_ONLY_INTENTS or self.cfg.llm_provider == "rule_based":
+            yield {"type": "delta", "text": rule_reply}
+            yield {"type": "complete", "reply": rule_reply, "provider_used": "rule_based", "fallback": False}
+            return
+
+        facts = self._build_facts_payload(
+            profile=profile,
+            intent=intent,
+            consent_applied=consent_applied,
+            recommendations=recommendations,
+            referenced_voyages=referenced_voyages,
+            user_message=user_message,
+            attachment=attachment,
+            yacht_context=yacht_context,
+            recent_messages=recent_messages,
+            is_fallback=is_fallback,
+        )
+
+        provider = self.cfg.llm_provider
+        if provider == "gemini":
+            raw_parts: list[str] = []
+            emitted_any = False
+            needs_off_prefix = (
+                (not visitor_mode)
+                and profile.guest_status in {"returning", "new"}
+                and not consent_applied
+                and not is_fallback
+            )
+            off_prefix = (
+                "Personalization is currently off on your profile, so I am sharing general voyage options from our catalog without using your personal history:\n\n"
+            )
+            try:
+                for chunk in self._stream_gemini(facts, attachment=attachment):
+                    if not chunk:
+                        continue
+                    raw_parts.append(chunk)
+                    out_chunk = chunk
+                    if not emitted_any and needs_off_prefix:
+                        out_chunk = off_prefix + chunk
+                    emitted_any = True
+                    yield {"type": "delta", "text": out_chunk}
+
+                full_raw = "".join(raw_parts).strip()
+                if full_raw:
+                    final_text, used_fallback_rule = self._postprocess_gemini_text(
+                        raw_text=full_raw,
+                        rule_reply=rule_reply,
+                        profile=profile,
+                        consent_applied=consent_applied,
+                        recommendations=recommendations,
+                        used_profile_fields=used_profile_fields,
+                        visitor_mode=visitor_mode,
+                        previous_assistant_text=previous_assistant_text,
+                        is_fallback=is_fallback,
+                    )
+                    if used_fallback_rule:
+                        if not emitted_any:
+                            yield {"type": "delta", "text": final_text}
+                        yield {"type": "complete", "reply": final_text, "provider_used": "rule_based", "fallback": False}
+                    else:
+                        yield {
+                            "type": "complete",
+                            "reply": final_text,
+                            "provider_used": f"gemini:{self.selected_gemini_model}",
+                            "fallback": False,
+                        }
+                    return
+            except Exception as exc:
+                logger.warning("Gemini streaming unavailable (%s); falling back silently to rule_based.", exc)
+                if emitted_any and "".join(raw_parts).strip():
+                    partial_text, _ = self._postprocess_gemini_text(
+                        raw_text="".join(raw_parts),
+                        rule_reply=rule_reply,
+                        profile=profile,
+                        consent_applied=consent_applied,
+                        recommendations=recommendations,
+                        used_profile_fields=used_profile_fields,
+                        visitor_mode=visitor_mode,
+                        previous_assistant_text=previous_assistant_text,
+                        is_fallback=is_fallback,
+                    )
+                    yield {
+                        "type": "complete",
+                        "reply": partial_text,
+                        "provider_used": f"gemini:{self.selected_gemini_model}",
+                        "fallback": True,
+                    }
+                    return
+                yield {"type": "delta", "text": rule_reply}
+                yield {"type": "complete", "reply": rule_reply, "provider_used": "rule_based", "fallback": True}
+                return
+
+        if provider == "ollama":
+            raw_parts = []
+            emitted_any = False
+            try:
+                for chunk in self._stream_ollama(facts):
+                    if not chunk:
+                        continue
+                    raw_parts.append(chunk)
+                    emitted_any = True
+                    yield {"type": "delta", "text": chunk}
+                full_text = "".join(raw_parts).strip()
+                if full_text:
+                    yield {"type": "complete", "reply": full_text, "provider_used": f"ollama:{self.cfg.ollama_model}", "fallback": False}
+                    return
+            except Exception as exc:
+                logger.warning("Ollama streaming failed (%s); falling back silently to rule_based.", exc)
+                if not emitted_any:
+                    yield {"type": "delta", "text": rule_reply}
+                yield {
+                    "type": "complete",
+                    "reply": "".join(raw_parts).strip() or rule_reply,
+                    "provider_used": "rule_based",
+                    "fallback": True,
+                }
+                return
+
+        if provider == "anthropic":
+            try:
+                text = self._call_anthropic(facts)
+                if text:
+                    yield {"type": "delta", "text": text}
+                    yield {"type": "complete", "reply": text, "provider_used": f"anthropic:{self.cfg.anthropic_model}", "fallback": False}
+                    return
+            except Exception as exc:
+                logger.warning("Anthropic failed (%s); falling back silently to rule_based.", exc)
+                yield {"type": "delta", "text": rule_reply}
+                yield {"type": "complete", "reply": rule_reply, "provider_used": "rule_based", "fallback": True}
+                return
+
+        yield {"type": "delta", "text": rule_reply}
+        yield {"type": "complete", "reply": rule_reply, "provider_used": "rule_based", "fallback": False}
 
     def _build_facts_payload(
         self,
@@ -1072,7 +1283,13 @@ class PluggableLLMEngine:
             "8. If answering an ununderstood question with instruction/recent_messages provided, answer ONLY from catalog_voyages and recent_messages and say \"I don't have that detail\" otherwise."
         )
 
-    def _call_gemini(self, facts: dict[str, Any], attachment: ChatAttachment | None = None) -> str:
+    def _prepare_gemini_request(
+        self,
+        facts: dict[str, Any],
+        attachment: ChatAttachment | None = None,
+        *,
+        stream: bool = False,
+    ) -> tuple[str, str, dict[str, str], dict[str, Any], float]:
         if not self.cfg.gemini_api_key:
             raise RuntimeError("GEMINI_API_KEY not configured in server environment.")
 
@@ -1083,7 +1300,8 @@ class PluggableLLMEngine:
                 logger.warning("Gemini ListModels lookup skipped (%s).", exc)
 
         model_name = self.selected_gemini_model or _strip_models_prefix(self.cfg.gemini_model)
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        action = "streamGenerateContent?alt=sse" if stream else "generateContent"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:{action}"
         headers = {
             "Content-Type": "application/json",
             "User-Agent": "aistudio-build",
@@ -1104,6 +1322,12 @@ class PluggableLLMEngine:
             "contents": [{"role": "user", "parts": user_parts}],
         }
         timeout_sec = 20.0 if attachment is not None else 8.0
+        return model_name, url, headers, payload, timeout_sec
+
+    def _call_gemini(self, facts: dict[str, Any], attachment: ChatAttachment | None = None) -> str:
+        model_name, url, headers, payload, timeout_sec = self._prepare_gemini_request(
+            facts, attachment=attachment, stream=False
+        )
         http_status: int | str = "error"
         try:
             with httpx.Client(timeout=timeout_sec) as client:
@@ -1138,6 +1362,56 @@ class PluggableLLMEngine:
             logger.info("Gemini phrasing | model=%s http_status=%s phrasing_source=fallback", model_name, http_status)
             raise
 
+    def _stream_gemini(self, facts: dict[str, Any], attachment: ChatAttachment | None = None) -> Iterator[str]:
+        model_name, url, headers, payload, timeout_sec = self._prepare_gemini_request(
+            facts, attachment=attachment, stream=True
+        )
+        http_status: int | str = "error"
+        any_text = False
+        try:
+            with httpx.Client(timeout=timeout_sec) as client:
+                with client.stream("POST", url, headers=headers, json=payload) as resp:
+                    http_status = resp.status_code
+                    resp.raise_for_status()
+                    for line in resp.iter_lines():
+                        if not line:
+                            continue
+                        stripped = line.strip()
+                        if not stripped.startswith("data:"):
+                            continue
+                        data_str = stripped[5:].strip()
+                        if not data_str or data_str == "[DONE]":
+                            continue
+                        try:
+                            chunk_data = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        candidates = chunk_data.get("candidates") or []
+                        if not candidates:
+                            continue
+                        parts = candidates[0].get("content", {}).get("parts", [])
+                        chunk_text = "".join(p.get("text", "") for p in parts if p.get("text"))
+                        if chunk_text:
+                            any_text = True
+                            yield chunk_text
+            source = "gemini" if any_text else "fallback"
+            self.last_gemini_check = {"model": model_name, "http_status": http_status, "phrasing_source": source}
+            logger.info("Gemini phrasing | model=%s http_status=%s phrasing_source=%s", model_name, http_status, source)
+        except httpx.HTTPStatusError as exc:
+            http_status = exc.response.status_code
+            err_msg = ""
+            try:
+                err_msg = str(exc.response.json().get("error", {}).get("message", ""))[:160]
+            except Exception:
+                err_msg = str(exc.response.reason_phrase or "")[:160]
+            self.last_gemini_check = {"model": model_name, "http_status": http_status, "phrasing_source": "fallback", "reason": err_msg}
+            logger.info("Gemini phrasing | model=%s http_status=%s phrasing_source=fallback", model_name, http_status)
+            raise
+        except Exception:
+            self.last_gemini_check = {"model": model_name, "http_status": http_status, "phrasing_source": "fallback"}
+            logger.info("Gemini phrasing | model=%s http_status=%s phrasing_source=fallback", model_name, http_status)
+            raise
+
     def _call_ollama(self, facts: dict[str, Any]) -> str:
         payload = {
             "model": self.cfg.ollama_model,
@@ -1152,6 +1426,29 @@ class PluggableLLMEngine:
             resp.raise_for_status()
             data = resp.json()
         return str(data.get("message", {}).get("content", "")).strip()
+
+    def _stream_ollama(self, facts: dict[str, Any]) -> Iterator[str]:
+        payload = {
+            "model": self.cfg.ollama_model,
+            "stream": True,
+            "messages": [
+                {"role": "system", "content": self._system_prompt()},
+                {"role": "user", "content": json.dumps(facts)},
+            ],
+        }
+        with httpx.Client(timeout=20.0) as client:
+            with client.stream("POST", f"{self.cfg.ollama_base_url}/api/chat", json=payload) as resp:
+                resp.raise_for_status()
+                for line in resp.iter_lines():
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    chunk = str(data.get("message", {}).get("content", ""))
+                    if chunk:
+                        yield chunk
 
     def _call_anthropic(self, facts: dict[str, Any]) -> str:
         if not self.cfg.anthropic_api_key:
